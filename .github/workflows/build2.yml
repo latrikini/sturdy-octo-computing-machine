@@ -1,5 +1,5 @@
 
-name: Barcelona 2 - AssetRipper to Unity iOS to Xcode IPA + IL2CPP Dump
+name: Barcelona - AssetRipper to Unity iOS to Xcode IPA + IL2CPP Dump
 
 on:
   workflow_dispatch:
@@ -36,6 +36,11 @@ jobs:
       - name: Préparer les dossiers
         run: mkdir -p logs export
 
+      - name: Installer les dépendances
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y curl wget unzip zip p7zip-full jq
+
       - name: Télécharger et vérifier APK
         shell: bash
         run: |
@@ -68,7 +73,7 @@ jobs:
           elif unzip -l game.apk | grep -qi 'Assembly-CSharp\.dll'; then
             echo "Backend : Mono"
           else
-            echo "Backend inconnu"
+            echo "::warning::Backend inconnu"
           fi
 
       - name: Télécharger AssetRipper
@@ -193,6 +198,11 @@ jobs:
       - name: Préparer les dossiers
         run: mkdir -p tools dump logs extracted
 
+      - name: Installer les dépendances
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y curl wget unzip zip jq file
+
       - name: Télécharger APK
         env:
           MF_URL: ${{ inputs.mediafire_url }}
@@ -207,21 +217,40 @@ jobs:
             DIRECT="$MF_URL"
           fi
 
-          [ -n "$DIRECT" ] || exit 1
+          [ -n "$DIRECT" ] || {
+            echo "::error::Lien direct introuvable"
+            exit 1
+          }
 
           curl -fL --retry 3 -A "Mozilla/5.0" \
             -o game.apk "$DIRECT"
 
           unzip -tq game.apk >/dev/null
+          ls -lh game.apk
+
+      - name: Vérifier backend IL2CPP
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          if ! unzip -l game.apk | grep -qi 'libil2cpp\.so'; then
+            echo "::error::Cet APK ne contient pas libil2cpp.so"
+            echo "Le jeu semble utiliser Mono ou un autre backend."
+            exit 1
+          fi
+
+          echo "Backend IL2CPP détecté"
 
       - name: Extraire les fichiers IL2CPP
+        shell: bash
         run: |
           set -euo pipefail
 
           unzip -o game.apk 'lib/*/libil2cpp.so' \
             -d extracted/
 
-          SO=$(find extracted -name libil2cpp.so | head -n1)
+          SO=$(find extracted -type f \
+            -name libil2cpp.so | head -n1)
 
           [ -n "$SO" ] || {
             echo "::error::libil2cpp.so introuvable"
@@ -233,7 +262,8 @@ jobs:
           unzip -o game.apk '*global-metadata.dat' \
             -d extracted/
 
-          META=$(find extracted -name global-metadata.dat | head -n1)
+          META=$(find extracted -type f \
+            -name global-metadata.dat | head -n1)
 
           [ -n "$META" ] || {
             echo "::error::global-metadata.dat introuvable"
@@ -242,9 +272,11 @@ jobs:
 
           cp "$META" dump/global-metadata.dat
 
+          echo "=== Fichiers IL2CPP extraits ==="
           ls -lh dump/
 
       - name: Télécharger Il2CppDumper
+        shell: bash
         run: |
           set -euo pipefail
 
@@ -303,10 +335,11 @@ jobs:
           echo "Code de sortie : $DUMPER_EXIT"
 
           echo "=== Fichiers générés ==="
-          find dump -maxdepth 3 -type f -printf '%p (%s bytes)\n'
+          find dump -maxdepth 4 -type f \
+            -printf '%p (%s bytes)\n'
 
-          # Console.ReadKey peut provoquer un crash après
-          # la génération des fichiers. On vérifie les résultats.
+          # Console.ReadKey peut échouer après la génération.
+          # On vérifie les fichiers réellement produits.
 
           if [ ! -s dump/dump.cs ]; then
             echo "::error::dump.cs absent ou vide"
@@ -320,6 +353,7 @@ jobs:
           echo "Il2CppDumper : résultats vérifiés"
 
       - name: Télécharger Cpp2IL
+        shell: bash
         run: |
           set -euo pipefail
 
@@ -335,9 +369,11 @@ jobs:
           fi
 
           [ -n "$URL" ] || {
-            echo "::warning::Archive Cpp2IL introuvable"
-            exit 0
+            echo "::error::Archive Cpp2IL introuvable"
+            exit 1
           }
+
+          echo "Téléchargement : $URL"
 
           curl -fL -o cpp2il_raw "$URL"
 
@@ -353,35 +389,64 @@ jobs:
 
           find tools/Cpp2IL -type f -exec chmod +x {} \;
 
-      - name: Exécuter Cpp2IL
-        continue-on-error: true
+          echo "=== Fichiers Cpp2IL ==="
+          find tools/Cpp2IL -maxdepth 3 -type f
+
+      - name: Exécuter Cpp2IL - correction chemin APK
+        shell: bash
         run: |
-          set -uo pipefail
+          set -euo pipefail
 
           CPP2IL_BIN=$(find tools/Cpp2IL -type f \
             \( -name Cpp2IL -o -name 'Cpp2IL*' \) |
             head -n1)
 
-          if [ -z "$CPP2IL_BIN" ]; then
-            echo "::warning::Binaire Cpp2IL absent"
+          [ -n "$CPP2IL_BIN" ] || {
+            echo "::error::Binaire Cpp2IL introuvable"
+            exit 1
+          }
+
+          mkdir -p dump/cpp2il_out
+
+          echo "=== Vérification APK ==="
+          unzip -l game.apk | grep -E \
+            'libil2cpp\.so|global-metadata\.dat|globalgamemanagers|data\.unity3d' \
+            | head -n 40 || true
+
+          echo "=== Exécution Cpp2IL ==="
+
+          if [[ "$CPP2IL_BIN" == *.dll ]]; then
+            dotnet "$CPP2IL_BIN" \
+              --game-path "$PWD/game.apk" \
+              --output-to "$PWD/dump/cpp2il_out" \
+              2>&1 | tee logs/cpp2il.log
+          else
+            "$CPP2IL_BIN" \
+              --game-path "$PWD/game.apk" \
+              --output-to "$PWD/dump/cpp2il_out" \
+              2>&1 | tee logs/cpp2il.log
+          fi
+
+          echo "=== Résultats Cpp2IL ==="
+          find dump/cpp2il_out -type f | head -n 100
+
+          if [ -z "$(find dump/cpp2il_out -type f -print -quit)" ]; then
+            echo "::error::Cpp2IL n'a généré aucun fichier"
             exit 1
           fi
 
-          "$CPP2IL_BIN" \
-            --game-path dump \
-            --exe-name libil2cpp.so \
-            --output-root dump/cpp2il_out \
-            --parallel \
-            2>&1 | tee logs/cpp2il.log
-
-          echo "=== Fichiers Cpp2IL ==="
-          find dump/cpp2il_out -type f | head -n80 || true
+          echo "Cpp2IL terminé"
 
       - name: Créer archive IL2CPP
+        shell: bash
         run: |
+          set -euo pipefail
+
           cd dump
           zip -qr ../il2cpp_dump.zip .
-          ls -lh ../il2cpp_dump.zip
+          cd ..
+
+          ls -lh il2cpp_dump.zip
 
       - name: Upload résultats IL2CPP
         uses: actions/upload-artifact@v4
@@ -431,6 +496,7 @@ jobs:
           name: unity-export
 
       - name: Décompresser projet
+        shell: bash
         run: |
           set -euo pipefail
 
@@ -441,6 +507,7 @@ jobs:
 
           [ -f "$PROJECT/ProjectSettings/ProjectVersion.txt" ] || {
             echo "::error::ProjectVersion.txt absent"
+            find src -maxdepth 4 -type f | head -n 100
             exit 1
           }
 
@@ -451,6 +518,7 @@ jobs:
       # ----------------------------------------------------------
 
       - name: Correctif CompressionLevel
+        shell: bash
         run: |
           set -euo pipefail
 
@@ -472,6 +540,7 @@ jobs:
       # ----------------------------------------------------------
 
       - name: Correctif SafeFileSystem
+        shell: bash
         run: |
           set -euo pipefail
 
@@ -555,6 +624,7 @@ jobs:
       # ----------------------------------------------------------
 
       - name: Correctif Force LoadLevelCtrl
+        shell: bash
         run: |
           set -euo pipefail
 
@@ -632,6 +702,7 @@ jobs:
       # ----------------------------------------------------------
 
       - name: Correctif Force Factories
+        shell: bash
         run: |
           set -euo pipefail
 
@@ -843,7 +914,9 @@ jobs:
                   {
                       try
                       {
-                          SIO.File.AppendAllText(path, line + "\n" + stack + "\n");
+                          SIO.File.AppendAllText(
+                              path,
+                              line + "\n" + stack + "\n");
                       }
                       catch {}
                   }
@@ -1003,6 +1076,7 @@ jobs:
 
               if [ -n "$LC" ]; then
                 chmod +x "$LC"
+
                 "$LC" --activate-all \
                   --username "$UNITY_EMAIL" \
                   --password "$UNITY_PASSWORD" \
@@ -1090,6 +1164,7 @@ jobs:
           name: xcode-project
 
       - name: Décompresser
+        shell: bash
         run: |
           set -euo pipefail
 
@@ -1127,6 +1202,7 @@ jobs:
             2>&1 | tee out/xcodebuild.log | tail -n 60
 
       - name: Générer IPA
+        shell: bash
         run: |
           set -euo pipefail
 
