@@ -869,6 +869,95 @@ jobs:
           print("Fichiers corrigés (isError) :", n)
           PY
 
+      - name: Stubs natifs GameCenter pour le linker iOS (Undefined symbols)
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          python3 - <<'PY'
+          import glob, re, os
+
+          root = "src/ExportedProject/Assets"
+
+          known = [
+              "_GameCenterGenerateIdentityVerificationSignature", "_GameCenterGetLocalPlayer",
+              "_GameCenterInit", "_GameCenterLoadAchievementDescriptions", "_GameCenterLoadAchievements",
+              "_GameCenterLoadFriends", "_GameCenterLoadLeaderboard", "_GameCenterLoadLeaderboardForIDs",
+              "_GameCenterLoadPhoto", "_GameCenterLoadPlayers", "_GameCenterReportAchievement",
+              "_GameCenterReportAchievements", "_GameCenterReportScore", "_GameCenterResetAchievements",
+              "_GameCenterShowLoginView", "_GameCenterShowView",
+          ]
+
+          INTS = {"int", "Int32", "uint", "UInt32", "bool", "Boolean", "short", "Int16", "ushort",
+                  "UInt16", "byte", "Byte", "sbyte", "SByte", "char", "Char"}
+
+          def cparam(t):
+              t = t.strip().replace("System.", "")
+              if t in ("string", "String"):
+                  return "const char*"
+              if t in INTS:
+                  return "int"
+              if t in ("float", "Single"):
+                  return "float"
+              if t in ("double", "Double"):
+                  return "double"
+              if t in ("long", "Int64", "ulong", "UInt64"):
+                  return "long long"
+              return "void*"
+
+          def cret(t):
+              t = t.strip().replace("System.", "")
+              if t == "void":
+                  return "void", ""
+              c = cparam(t)
+              if c == "const char*" or c == "void*":
+                  return c, "return NULL;"
+              return c, "return 0;"
+
+          funcs = {}
+          for p in glob.glob(root + "/**/GameCenterPlugin.cs", recursive=True):
+              s = open(p, encoding="utf-8-sig", errors="ignore").read()
+              for m in re.finditer(
+                      r'DllImport\(\s*"__Internal"[^\]]*\]\s*(?:\[[^\]]*\]\s*)*(?:public|private|internal|protected)?\s*static\s+extern\s+([\w.\[\]<>]+)\s+(\w+)\s*\(([^)]*)\)\s*;',
+                      s):
+                  ret, name, ps = m.group(1), m.group(2), m.group(3)
+                  ps = re.sub(r'\[[^\]]*\]', '', ps)
+                  params = []
+                  for x in [y.strip() for y in ps.split(",") if y.strip()]:
+                      toks = x.split()
+                      if toks and toks[0] in ("ref", "out", "in"):
+                          params.append("void*")
+                      elif len(toks) >= 2:
+                          params.append(cparam(toks[-2]))
+                      else:
+                          params.append("void*")
+                  funcs[name] = (ret, params)
+
+          print("Fonctions trouvées dans GameCenterPlugin.cs :", sorted(funcs))
+
+          for k in known:
+              if k not in funcs:
+                  print("Fonction absente du parsing, stub générique :", k)
+                  funcs[k] = ("void", [])
+
+          lines = ["#include <stddef.h>", ""]
+          for name in sorted(funcs):
+              ret, params = funcs[name]
+              cr, body = cret(ret)
+              args = ", ".join(f"{t} a{i}" for i, t in enumerate(params)) or "void"
+              voids = " ".join(f"(void)a{i};" for i in range(len(params)))
+              lines.append(f"{cr} {name}({args}) {{ {voids} {body} }}")
+          lines.append("")
+
+          out_dir = root + "/Plugins/iOS"
+          os.makedirs(out_dir, exist_ok=True)
+          with open(out_dir + "/GameCenterStubs.c", "w", encoding="utf-8") as f:
+              f.write("\n".join(lines))
+
+          print("=== GameCenterStubs.c ===")
+          print("\n".join(lines))
+          PY
+
       # ----------------------------------------------------------
       # OVERLAY DE DIAGNOSTIC (affiche les erreurs dans le jeu)
       # ----------------------------------------------------------
