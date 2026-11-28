@@ -1,4 +1,4 @@
-name: Barcelona 2 - AssetRipper → Unity iOS → Xcode → IPA
+name: Barcelona - AssetRipper → Unity iOS → Xcode → IPA + Il2CppDump
 
 on:
   workflow_dispatch:
@@ -72,6 +72,102 @@ jobs:
         with:
           name: logs-rip
           path: logs/
+
+  # =========================================================
+  il2cpp-dump:
+    needs: rip
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Récupérer l'APK + outils
+        run: |
+          set -euo pipefail
+          mkdir -p tools dump logs
+
+          MF_URL="${{ github.event.inputs.mediafire_url }}"
+          if echo "$MF_URL" | grep -q 'mediafire\.com'; then
+            DIRECT=$(curl -sL -A "Mozilla/5.0" "$MF_URL" | grep -oP 'https://download[0-9]*\.mediafire\.com/[^"'"'"' ]+' | head -n1 || true)
+          else DIRECT="$MF_URL"; fi
+          curl -sL -A "Mozilla/5.0" -o game.apk "$DIRECT"
+
+          # Il2CppDumper
+          DUMPER_URL=$(curl -s https://api.github.com/repos/Perfare/Il2CppDumper/releases/latest \
+            | jq -r '.assets[] | select(.name | test("Il2CppDumper-net6"; "i")) | .browser_download_url' | head -n1)
+          curl -sL -o dumper.zip "$DUMPER_URL"
+          unzip -q dumper.zip -d tools/Il2CppDumper
+
+          # Cpp2IL
+          CPP2IL_URL=$(curl -s https://api.github.com/repos/SamboyCoding/Cpp2IL/releases/latest \
+            | jq -r '.assets[] | select(.name | test("Cpp2IL-.*-Linux"; "i")) | .browser_download_url' | head -n1)
+          curl -sL -o cpp2il.zip "$CPP2IL_URL"
+          unzip -q cpp2il.zip -d tools/Cpp2IL
+          chmod +x tools/Cpp2IL/Cpp2IL || true
+          find tools/Cpp2IL -type f -name 'Cpp2IL*' -exec chmod +x {} \;
+
+      - name: Extraire libil2cpp.so + global-metadata.dat
+        run: |
+          set -euo pipefail
+          mkdir -p extracted
+
+          unzip -l game.apk | grep -E 'lib/.*/libil2cpp\.so' || true
+          unzip -o game.apk 'lib/*/libil2cpp.so' -d extracted/ || true
+
+          SO=$(find extracted -name 'libil2cpp.so' | head -n1)
+          [ -n "$SO" ] || { echo "::error::libil2cpp.so introuvable"; exit 1; }
+          echo "libil2cpp.so trouvé : $SO"
+          cp "$SO" dump/libil2cpp.so
+
+          unzip -l game.apk | grep -i 'global-metadata.dat' || true
+          unzip -o game.apk '*global-metadata.dat' -d extracted/ || true
+
+          META=$(find extracted -name 'global-metadata.dat' | head -n1)
+          [ -n "$META" ] || { echo "::error::global-metadata.dat introuvable"; exit 1; }
+          echo "global-metadata.dat trouvé : $META"
+          cp "$META" dump/global-metadata.dat
+
+          ls -lh dump/
+
+      - name: Lancer Il2CppDumper
+        run: |
+          set -euo pipefail
+          cd tools/Il2CppDumper
+          # Mode non-interactif
+          printf "1\n" | dotnet Il2CppDumper.dll ../../dump/libil2cpp.so ../../dump/global-metadata.dat ../../dump/ 2>&1 | tee ../../logs/il2cppdumper.log
+          cd ../..
+          echo "=== Contenu du dump ==="
+          ls -lh dump/ | head -n 50
+
+      - name: Lancer Cpp2IL
+        run: |
+          set -euo pipefail
+          CPP2IL_BIN=$(find tools/Cpp2IL -type f -name 'Cpp2IL*' | head -n1)
+          echo "Cpp2IL binary : $CPP2IL_BIN"
+          "$CPP2IL_BIN" \
+            --game-path dump \
+            --exe-name libil2cpp.so \
+            --output-root dump/cpp2il_out \
+            --parallel 2>&1 | tee logs/cpp2il.log || true
+
+          echo "=== Résultat Cpp2IL ==="
+          find dump/cpp2il_out -type f | head -n 80 || echo "aucun fichier généré"
+
+      - name: Zip des résultats
+        run: |
+          cd dump && zip -qr ../il2cpp_dump.zip . && ls -lh ../il2cpp_dump.zip
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: il2cpp-dump
+          path: il2cpp_dump.zip
+          retention-days: 5
+
+      - name: Upload Gofile
+        run: |
+          RESP=$(curl -s -F "file=@il2cpp_dump.zip" https://upload.gofile.io/uploadfile)
+          LINK=$(echo "$RESP" | jq -r '.data.downloadPage // empty')
+          [ -n "$LINK" ] || { echo "Gofile échoué : $RESP"; exit 1; }
+          echo "### 🧬 Il2CppDumper + Cpp2IL : $LINK" >> "$GITHUB_STEP_SUMMARY"
+          echo "$LINK"
 
   # =========================================================
   unity-ios:
@@ -241,7 +337,6 @@ jobs:
           }
           EOF
           echo "LoadLevelCtrl forcé écrit"
-          head -n 15 "$F"
 
       - name: Correctif 6 - Force Factories init
         run: |
@@ -346,9 +441,8 @@ jobs:
           }
           EOF
           echo "Factories forcé écrit"
-          head -n 20 "$F"
 
-      - name: Sources de chargement (LoadLevelCtrl, HouseKeeper, Factories) -> Gofile
+      - name: Sources de chargement -> Gofile
         run: |
           set +e
           mkdir -p logs
@@ -357,10 +451,10 @@ jobs:
           echo "--- Assets/ (racine) ---" >> "$OUT"
           ls -la src/ExportedProject/Assets >> "$OUT" 2>&1
           echo "" >> "$OUT"
-          echo "--- StreamingAssets dans l'export ---" >> "$OUT"
+          echo "--- StreamingAssets ---" >> "$OUT"
           find src -ipath '*StreamingAssets*' | head -n 80 >> "$OUT"
           echo "" >> "$OUT"
-          echo "--- Scenes (.unity) ---" >> "$OUT"
+          echo "--- Scenes ---" >> "$OUT"
           find src -name '*.unity' >> "$OUT"
           echo "" >> "$OUT"
           for N in LoadLevelCtrl HouseKeeper Factories; do
@@ -374,13 +468,11 @@ jobs:
           RESP=$(curl -s -F "file=@$OUT" https://upload.gofile.io/uploadfile)
           LINK=$(echo "$RESP" | jq -r '.data.downloadPage // empty')
           if [ -n "$LINK" ]; then
-            echo "### 📄 Sources de chargement : $LINK" >> "$GITHUB_STEP_SUMMARY"
+            echo "### 📄 Sources : $LINK" >> "$GITHUB_STEP_SUMMARY"
             echo "Lien Gofile : $LINK"
-          else
-            echo "Gofile échoué : $RESP"
           fi
 
-      - name: Ajouter l'overlay de logs sur l'écran (debug + envoi Gofile)
+      - name: Ajouter l'overlay de logs
         if: ${{ github.event.inputs.debug_overlay == 'true' }}
         run: |
           mkdir -p src/ExportedProject/Assets
@@ -425,10 +517,7 @@ jobs:
                   UE.Application.logMessageReceived += OnLog;
               }
 
-              void OnDestroy()
-              {
-                  UE.Application.logMessageReceived -= OnLog;
-              }
+              void OnDestroy() { UE.Application.logMessageReceived -= OnLog; }
 
               void Update()
               {
@@ -469,10 +558,7 @@ jobs:
                           else sb.AppendLine("   " + name + "  " + new SIO.FileInfo(e).Length + " o");
                       }
                   }
-                  catch (System.Exception ex)
-                  {
-                      sb.AppendLine(label + " : erreur " + ex.Message);
-                  }
+                  catch (System.Exception ex) { sb.AppendLine(label + " : erreur " + ex.Message); }
               }
 
               static void DumpFields(System.Text.StringBuilder sb, UE.MonoBehaviour mb)
@@ -493,11 +579,7 @@ jobs:
                               if (o == null) v = "null";
                               else if (o is UE.Object) v = "{UE:" + ((UE.Object)o).name + "}";
                               else if (o is System.Collections.ICollection) v = o.GetType().Name + " count=" + ((System.Collections.ICollection)o).Count;
-                              else
-                              {
-                                  v = o.ToString();
-                                  if (v.Length > 120) v = v.Substring(0, 120) + "...";
-                              }
+                              else { v = o.ToString(); if (v.Length > 120) v = v.Substring(0, 120) + "..."; }
                           }
                           catch (System.Exception ex) { v = "<erreur " + ex.GetType().Name + ">"; }
                           sb.AppendLine("   " + (f.IsStatic ? "static " : "") + f.FieldType.Name + " " + f.Name + " = " + v);
@@ -547,12 +629,8 @@ jobs:
                           sb.AppendLine("   " + mb.GetType().FullName + " @ " + mb.gameObject.name + " (" + mb.gameObject.scene.name + ")");
                       }
                   }
-                  catch (System.Exception ex)
-                  {
-                      sb.AppendLine("SNAPSHOT erreur : " + ex);
-                  }
-                  try { SIO.File.AppendAllText(path, sb.ToString()); }
-                  catch (System.Exception) { }
+                  catch (System.Exception ex) { sb.AppendLine("SNAPSHOT erreur : " + ex); }
+                  try { SIO.File.AppendAllText(path, sb.ToString()); } catch (System.Exception) { }
               }
 
               System.Collections.IEnumerator Upload()
@@ -566,10 +644,7 @@ jobs:
                       if (txt.Length > 600000) txt = txt.Substring(txt.Length - 600000);
                       data = System.Text.Encoding.UTF8.GetBytes(txt);
                   }
-                  catch (System.Exception e)
-                  {
-                      uploadStatus = "ECHEC lecture : " + e.Message;
-                  }
+                  catch (System.Exception e) { uploadStatus = "ECHEC lecture : " + e.Message; }
 
                   if (data != null)
                   {
@@ -580,9 +655,7 @@ jobs:
                           req.timeout = 60;
                           yield return req.SendWebRequest();
                           if (req.result != UE.Networking.UnityWebRequest.Result.Success)
-                          {
                               uploadStatus = "ECHEC envoi : " + req.error;
-                          }
                           else
                           {
                               string body = req.downloadHandler.text;
@@ -592,10 +665,7 @@ jobs:
                                   link = m.Groups[1].Value.Replace("\\/", "/");
                                   uploadStatus = "Log envoye.";
                               }
-                              else
-                              {
-                                  uploadStatus = "ECHEC reponse : " + body;
-                              }
+                              else uploadStatus = "ECHEC reponse : " + body;
                           }
                       }
                   }
@@ -715,18 +785,17 @@ jobs:
           }
           EOF
 
-      - name: Build Unity dans Docker (activation par compte)
+      - name: Build Unity dans Docker
         run: |
           set +e
           VER=$(grep -oP 'm_EditorVersion: \K\S+' src/ExportedProject/ProjectSettings/ProjectVersion.txt)
           IMAGE="unityci/editor:ubuntu-${VER}-ios-3"
           echo "Image : $IMAGE"
-          docker pull "$IMAGE" >/dev/null || { echo "::error::Image introuvable : $IMAGE (voir hub.docker.com/r/unityci/editor/tags)"; exit 1; }
+          docker pull "$IMAGE" >/dev/null || { echo "::error::Image introuvable : $IMAGE"; exit 1; }
 
           docker run --rm -e UNITY_EMAIL -e UNITY_PASSWORD \
             -v "$PWD/src/ExportedProject:/project" -v "$PWD/logs:/logs" "$IMAGE" bash -c '
               LC=$(find /opt/unity -name Unity.Licensing.Client -type f | head -n1)
-              echo "Licensing client : $LC"
               if [ -n "$LC" ]; then
                 chmod +x "$LC"
                 "$LC" --activate-all --username "$UNITY_EMAIL" --password "$UNITY_PASSWORD" --include-personal 2>&1 | tee /logs/license.log
@@ -742,37 +811,15 @@ jobs:
           UNITY_EXIT=$(cat logs/unity_exit.txt 2>/dev/null || echo "inconnu")
           echo "=== Code de sortie Unity : $UNITY_EXIT ==="
 
-          echo "--- licence ---";  tail -n 8 logs/license.log 2>/dev/null || true
-
-          echo "--- erreurs CS (uniques) ---"
-          grep -oE '[^ ]+\([0-9]+,[0-9]+\): error CS[0-9]+: .*' logs/unity_build.log 2>/dev/null | sort -u | head -n 40 || true
-
-          echo "--- Résultat du build (lignes CIBUILD) ---"
-          grep -E 'CIBUILD' logs/unity_build.log 2>/dev/null | cut -c1-400 | head -n 120 || echo "aucune ligne CIBUILD (la méthode de build n'a peut-être pas été exécutée)"
-
-          echo "--- Détail ManagedStripped / UnityLinker ---"
-          grep -n -iE 'ManagedStripped|unitylinker|Mono\.Cecil|failed to resolve|AssemblyResolutionException|linker' logs/unity_build.log 2>/dev/null | grep -v 'warning CS' | cut -c1-300 | head -n 60 || true
-
-          echo "--- Exceptions / post-process / xcode dans le log ---"
-          grep -iE 'exception|postprocess|post-process|xcode|pbxproj|error:' logs/unity_build.log 2>/dev/null | grep -v 'warning CS' | sort -u | head -n 40 || true
-
-          echo "--- Contenu de build/iOS ---"
-          ls -la src/ExportedProject/build/iOS 2>/dev/null | head -n 40 || echo "dossier build/iOS absent"
-          echo "--- Contenu de Unity-iPhone.xcodeproj ---"
-          ls -laR src/ExportedProject/build/iOS/Unity-iPhone.xcodeproj 2>/dev/null | head -n 30 || echo "xcodeproj absent"
-
-          echo "--- fin du log Unity (sans warnings) ---"
-          grep -v 'warning CS' logs/unity_build.log 2>/dev/null | tail -n 25 || true
-
           if [ "$UNITY_EXIT" != "0" ]; then
-            echo "::error::Unity a terminé avec le code $UNITY_EXIT (build échoué)"
+            echo "::error::Unity a terminé avec le code $UNITY_EXIT"
             exit 1
           fi
           if [ ! -f src/ExportedProject/build/iOS/Unity-iPhone.xcodeproj/project.pbxproj ]; then
-            echo "::error::project.pbxproj absent : Unity n'a pas généré le projet Xcode complet"
+            echo "::error::project.pbxproj absent"
             exit 1
           fi
-          echo "OK : projet Xcode complet généré"
+          echo "OK : projet Xcode généré"
 
       - uses: actions/upload-artifact@v4
         if: always()
@@ -786,8 +833,6 @@ jobs:
           set -euo pipefail
           cd src/ExportedProject/build/iOS && zip -qr "$GITHUB_WORKSPACE/xcode_project.zip" .
           ls -lh "$GITHUB_WORKSPACE/xcode_project.zip"
-          echo "--- vérification du zip ---"
-          unzip -l "$GITHUB_WORKSPACE/xcode_project.zip" | grep -E 'project\.pbxproj' || { echo "::error::project.pbxproj absent du zip"; exit 1; }
 
       - uses: actions/upload-artifact@v4
         with:
@@ -798,7 +843,7 @@ jobs:
         run: |
           RESP=$(curl -s -F "file=@xcode_project.zip" https://upload.gofile.io/uploadfile)
           LINK=$(echo "$RESP" | jq -r '.data.downloadPage // empty')
-          [ -n "$LINK" ] || { echo "::error::Gofile échoué : $RESP"; exit 1; }
+          [ -n "$LINK" ] || { echo "::error::Gofile échoué"; exit 1; }
           echo "### 📦 Projet Xcode : $LINK" >> "$GITHUB_STEP_SUMMARY"
           echo "$LINK"
 
@@ -815,28 +860,24 @@ jobs:
       - name: Décompresser et vérifier
         run: |
           mkdir -p xc && unzip -q xcode_project.zip -d xc
-          echo "--- racine ---"; ls -la xc | head -n 30
-          echo "--- xcodeproj ---"; find xc -maxdepth 3 -name '*.xcodeproj'
-          echo "--- pbxproj ---"; find xc -name 'project.pbxproj' | head
-          find xc -name 'project.pbxproj' | grep -q . || { echo "::error::Aucun project.pbxproj dans le projet reçu"; exit 1; }
+          find xc -name 'project.pbxproj' | grep -q . || { echo "::error::Aucun project.pbxproj"; exit 1; }
 
       - name: Archive non signé
         run: |
           set -o pipefail
           PBX=$(find xc -name 'project.pbxproj' | head -n1)
           PROJ=$(dirname "$PBX")
-          echo "Projet utilisé : $PROJ"
           mkdir -p out
           xcodebuild -project "$PROJ" -scheme Unity-iPhone -configuration Release \
             -sdk iphoneos -archivePath out/Barcelona.xcarchive \
             CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
             archive 2>&1 | tee out/xcodebuild.log | tail -n 60
 
-      - name: Créer l'IPA non signé (Barcelona By Randu)
+      - name: Créer l'IPA non signé
         run: |
           set -euo pipefail
           APP=$(find out/Barcelona.xcarchive/Products/Applications -maxdepth 1 -name '*.app' | head -n1)
-          [ -n "$APP" ] || { echo "::error::Aucun .app dans l'archive"; exit 1; }
+          [ -n "$APP" ] || { echo "::error::Aucun .app"; exit 1; }
           rm -rf Payload && mkdir -p Payload && cp -R "$APP" Payload/
           zip -qry "out/Barcelona By Randu.ipa" Payload
           ls -lh out/
@@ -847,18 +888,18 @@ jobs:
           name: ipa-and-logs
           path: out/
 
-      - name: Upload Gofile (Barcelona By Randu.ipa)
+      - name: Upload Gofile (IPA)
         run: |
           set -euo pipefail
           RESP=$(curl -s -F "file=@out/Barcelona By Randu.ipa;filename=Barcelona By Randu.ipa" https://upload.gofile.io/uploadfile)
           LINK=$(echo "$RESP" | jq -r '.data.downloadPage // empty')
-          [ -n "$LINK" ] || { echo "::error::Gofile échoué : $RESP"; exit 1; }
-          echo "### 📱 Barcelona By Randu (IPA non signé) : $LINK" >> "$GITHUB_STEP_SUMMARY"
+          [ -n "$LINK" ] || { echo "::error::Gofile échoué"; exit 1; }
+          echo "### 📱 Barcelona By Randu (IPA) : $LINK" >> "$GITHUB_STEP_SUMMARY"
           echo "$LINK"
 
   # =========================================================
   report:
-    needs: [rip, unity-ios, xcode-ipa]
+    needs: [rip, il2cpp-dump, unity-ios, xcode-ipa]
     if: always()
     runs-on: ubuntu-latest
     permissions:
@@ -867,55 +908,20 @@ jobs:
     env:
       GH_TOKEN: ${{ github.token }}
       R_RIP: ${{ needs.rip.result }}
+      R_IL2CPP: ${{ needs.il2cpp-dump.result }}
       R_UNITY: ${{ needs.unity-ios.result }}
       R_IPA: ${{ needs.xcode-ipa.result }}
     steps:
-      - name: Rapport + analyse des logs Unity
+      - name: Rapport
         run: |
-          mkdir -p logs
-          icon() { case "$1" in success) echo "✅";; failure) echo "❌";; skipped) echo "⏭️";; cancelled) echo "🚫";; *) echo "⚠️";; esac; }
-
-          JOB_ID=$(gh api "repos/${{ github.repository }}/actions/runs/${{ github.run_id }}/jobs" \
-            --jq '.jobs[] | select(.name=="unity-ios") | .id' || true)
-          if [ -n "${JOB_ID:-}" ]; then
-            gh api "repos/${{ github.repository }}/actions/jobs/$JOB_ID/logs" > logs/unity_job.log 2>/dev/null || true
-          fi
-          touch logs/unity_job.log
-
-          CS_LINES=$(grep -oE '[^ ]+\([0-9]+,[0-9]+\): error CS[0-9]+: .*' logs/unity_job.log | sort -u | head -n 40 || true)
-          if [ -n "$CS_LINES" ]; then N_CS=$(echo "$CS_LINES" | wc -l); else N_CS=0; fi
-          LIC_LINES=$(grep -iE 'Activation processed|ASSIGN_SEAT|SameMachine|unauthorized|two.?factor|verification|login failed' logs/unity_job.log | sort -u | head -n 10 || true)
-          CIB_LINES=$(grep -E 'CIBUILD' logs/unity_job.log | cut -c1-400 | head -n 80 || true)
-          DISK_LINES=$(grep -iE 'No space left on device' logs/unity_job.log | head -n 3 || true)
-          DOCKER_LINES=$(grep -iE 'Image introuvable|manifest unknown|pull access denied' logs/unity_job.log | sort -u | head -n 5 || true)
-          BUILD_ERR=$(grep -iE 'Code de sortie Unity|project.pbxproj absent|Aborting batchmode|Scripts have compiler errors|ERREUR:' logs/unity_job.log | sort -u | head -n 10 || true)
-
+          icon() { case "$1" in success) echo "✅";; failure) echo "❌";; skipped) echo "⏭️";; *) echo "⚠️";; esac; }
           {
             echo "## Rapport du workflow"
             echo ""
             echo "| Job | Résultat |"
             echo "|---|---|"
-            echo "| rip (APK → projet Unity) | $(icon "$R_RIP") $R_RIP |"
-            echo "| unity-ios (Unity → projet Xcode) | $(icon "$R_UNITY") $R_UNITY |"
-            echo "| xcode-ipa (Barcelona By Randu.ipa) | $(icon "$R_IPA") $R_IPA |"
-            echo ""
-            echo "### Diagnostic du build Unity"
-            if [ -n "$DISK_LINES" ]; then echo "- 💾 **Disque plein** détecté."; fi
-            if [ -n "$DOCKER_LINES" ]; then echo "- 🐳 Problème d'**image Docker** :"; echo '```'; echo "$DOCKER_LINES"; echo '```'; fi
-            if [ -n "$LIC_LINES" ]; then echo "- 🔑 **Licence** :"; echo '```'; echo "$LIC_LINES"; echo '```'; fi
-            echo "- 🧩 Erreurs de compilation C# (\`error CS\`) : **$N_CS**"
-            if [ -n "$CS_LINES" ]; then echo '```'; echo "$CS_LINES"; echo '```'; fi
-            if [ -n "$CIB_LINES" ]; then echo "- 🏗️ **Résultat du build Unity** :"; echo '```'; echo "$CIB_LINES"; echo '```'; fi
-            if [ -n "$BUILD_ERR" ]; then echo "- Messages d'échec :"; echo '```'; echo "$BUILD_ERR"; echo '```'; fi
-            if [ "$R_UNITY" = "success" ]; then echo ""; echo "🎉 Build Unity réussi : le lien Gofile du projet Xcode est dans le résumé du job \`unity-ios\`."; fi
-            if [ "$R_IPA" = "success" ]; then echo "📱 IPA **Barcelona By Randu** prêt : le lien Gofile est dans le résumé du job \`xcode-ipa\`."; fi
-            echo ""
-            echo "_Logs complets dans les artifacts \`unity-log\` et \`unity-build-logs\`._"
+            echo "| rip | $(icon "$R_RIP") $R_RIP |"
+            echo "| il2cpp-dump | $(icon "$R_IL2CPP") $R_IL2CPP |"
+            echo "| unity-ios | $(icon "$R_UNITY") $R_UNITY |"
+            echo "| xcode-ipa | $(icon "$R_IPA") $R_IPA |"
           } >> "$GITHUB_STEP_SUMMARY"
-
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: unity-log
-          path: logs/
-          if-no-files-found: warn
