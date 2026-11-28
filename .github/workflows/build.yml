@@ -1,0 +1,243 @@
+name: Barcelona - AssetRipper → Unity iOS → Xcode
+
+on:
+  workflow_dispatch:
+    inputs:
+      mediafire_url:
+        description: "Lien MediaFire (ou direct) de l'APK"
+        required: true
+        default: "https://www.mediafire.com/file/jvvycnn8ogxftgd/Barcelona+by+randomkzn.apk/file"
+      build_ipa:
+        description: "Compiler aussi un IPA non signé sur macOS"
+        type: boolean
+        default: false
+
+jobs:
+  # =========================================================
+  rip:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      GH_TOKEN: ${{ github.token }}
+      MF_URL: ${{ github.event.inputs.mediafire_url }}
+    steps:
+      - name: APK
+        run: |
+          set -euo pipefail
+          mkdir -p logs export
+          if echo "$MF_URL" | grep -q 'mediafire\.com'; then
+            DIRECT=$(curl -sL -A "Mozilla/5.0" "$MF_URL" | grep -oP 'https://download[0-9]*\.mediafire\.com/[^"'"'"' ]+' | head -n1 || true)
+          else DIRECT="$MF_URL"; fi
+          [ -n "$DIRECT" ] || { echo "::error::Lien direct introuvable"; exit 1; }
+          curl -sL -A "Mozilla/5.0" -o game.apk "$DIRECT"
+          unzip -tq game.apk >/dev/null || { echo "::error::APK invalide"; exit 1; }
+          ls -lh game.apk
+
+      - name: Détecter le backend
+        run: |
+          if unzip -l game.apk | grep -qi 'libil2cpp\.so'; then echo "Backend : IL2CPP"
+          elif unzip -l game.apk | grep -qi 'Assembly-CSharp\.dll'; then echo "Backend : Mono"
+          else echo "Backend : inconnu"; fi
+
+      - name: AssetRipper
+        run: |
+          set -euo pipefail
+          URL=$(curl -s -H "Authorization: Bearer $GH_TOKEN" https://api.github.com/repos/AssetRipper/AssetRipper/releases/latest \
+            | jq -r '.assets[] | select(.name | test("linux.*x64"; "i")) | .browser_download_url' | head -n1)
+          [ -n "$URL" ] || { echo "::error::URL AssetRipper introuvable"; exit 1; }
+          curl -sL -o ar_archive "$URL"; mkdir -p ar
+          case "$URL" in *.tar.xz) tar -xJf ar_archive -C ar;; *.tar.gz) tar -xzf ar_archive -C ar;; *.zip) unzip -q ar_archive -d ar;; esac
+          BIN=$(find ar -type f -name 'AssetRipper.GUI*' ! -name '*.dll' ! -name '*.pdb' ! -name '*.json' | head -n1)
+          chmod +x "$BIN"
+          "./$BIN" --headless --port 8888 --log --log-path "$PWD/logs/assetripper_internal.log" > logs/assetripper_stdout.log 2>&1 &
+          for i in $(seq 1 60); do curl -s -o /dev/null localhost:8888 && break; sleep 1; done
+          curl -s -o /dev/null -X POST localhost:8888/LoadFile --data-urlencode "path=$PWD/game.apk"
+          curl -s -o /dev/null -X POST localhost:8888/Export/UnityProject \
+            --data-urlencode "path=$PWD/export" --data-urlencode "createSubfolder=false"
+          grep -q 'Finished post-export' logs/assetripper_internal.log || { echo "::error::Export incomplet"; exit 1; }
+          [ -d export/ExportedProject/Assets ] || { echo "::error::ExportedProject introuvable"; find export -maxdepth 2; exit 1; }
+          grep -oE 'Exporting to Unity version [0-9a-z.]+' logs/assetripper_internal.log || true
+
+      - name: Zip de l'export
+        run: cd export && zip -qr ../export.zip . && ls -lh ../export.zip
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: unity-export
+          path: export.zip
+          retention-days: 3
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: logs-rip
+          path: logs/
+
+  # =========================================================
+  unity-ios:
+    needs: rip
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - name: Libérer de l'espace disque
+        run: |
+          df -h /
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/share/boost
+          sudo docker image prune --all --force || true
+          df -h /
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: unity-export
+
+      - name: Décompresser le projet
+        run: |
+          set -euo pipefail
+          mkdir -p src && unzip -q export.zip -d src
+          cat src/ExportedProject/ProjectSettings/ProjectVersion.txt
+          echo "--- Scènes du build ---"
+          grep -A20 'm_Scenes' src/ExportedProject/ProjectSettings/EditorBuildSettings.asset || true
+
+      - uses: actions/cache@v4
+        with:
+          path: src/ExportedProject/Library
+          key: Library-iOS-${{ github.run_id }}
+          restore-keys: Library-iOS-
+
+      - name: Build Unity → projet Xcode
+        id: unity
+        uses: game-ci/unity-builder@v4
+        env:
+          UNITY_EMAIL: ${{ secrets.UNITY_EMAIL }}
+          UNITY_PASSWORD: ${{ secrets.UNITY_PASSWORD }}
+        with:
+          projectPath: src/ExportedProject
+          targetPlatform: iOS
+          unityVersion: auto
+          buildName: Barcelona
+          allowDirtyBuild: true
+
+      - name: Zip du projet Xcode
+        run: |
+          set -euo pipefail
+          ls -la build/iOS/
+          cd build/iOS && zip -qr "$GITHUB_WORKSPACE/xcode_project.zip" .
+          ls -lh "$GITHUB_WORKSPACE/xcode_project.zip"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: xcode-project
+          path: xcode_project.zip
+
+      - name: Upload Gofile
+        run: |
+          RESP=$(curl -s -F "file=@xcode_project.zip" https://upload.gofile.io/uploadfile)
+          LINK=$(echo "$RESP" | jq -r '.data.downloadPage // empty')
+          [ -n "$LINK" ] || { echo "::error::Gofile échoué : $RESP"; exit 1; }
+          echo "### 📦 Projet Xcode : $LINK" >> "$GITHUB_STEP_SUMMARY"
+          echo "$LINK"
+
+  # =========================================================
+  xcode-ipa:
+    needs: unity-ios
+    if: ${{ github.event.inputs.build_ipa == 'true' }}
+    runs-on: macos-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: xcode-project
+
+      - name: Décompresser
+        run: mkdir -p xc && unzip -q xcode_project.zip -d xc && find xc -maxdepth 3 -name '*.xcodeproj'
+
+      - name: Archive non signé
+        run: |
+          set -o pipefail
+          PROJ=$(find xc -maxdepth 3 -name 'Unity-iPhone.xcodeproj' | head -n1)
+          [ -n "$PROJ" ] || { echo "::error::xcodeproj introuvable"; exit 1; }
+          mkdir -p out
+          xcodebuild -project "$PROJ" -scheme Unity-iPhone -configuration Release \
+            -sdk iphoneos -archivePath out/Barcelona.xcarchive \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+            archive 2>&1 | tee out/xcodebuild.log | tail -n 60
+
+      - name: Créer l'IPA non signé
+        run: |
+          set -euo pipefail
+          APP=$(find out/Barcelona.xcarchive/Products/Applications -maxdepth 1 -name '*.app' | head -n1)
+          mkdir -p Payload && cp -R "$APP" Payload/
+          zip -qry out/Barcelona-unsigned.ipa Payload
+          ls -lh out/
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ipa-and-logs
+          path: out/
+
+      - name: Upload Gofile
+        run: |
+          RESP=$(curl -s -F "file=@out/Barcelona-unsigned.ipa" https://upload.gofile.io/uploadfile)
+          LINK=$(echo "$RESP" | jq -r '.data.downloadPage // empty')
+          [ -n "$LINK" ] && echo "### 📱 IPA non signé : $LINK" >> "$GITHUB_STEP_SUMMARY"
+
+  # =========================================================
+  report:
+    needs: [rip, unity-ios, xcode-ipa]
+    if: always()
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+      R_RIP: ${{ needs.rip.result }}
+      R_UNITY: ${{ needs.unity-ios.result }}
+      R_IPA: ${{ needs.xcode-ipa.result }}
+    steps:
+      - name: Rapport + analyse des logs Unity
+        run: |
+          mkdir -p logs
+          icon() { case "$1" in success) echo "✅";; failure) echo "❌";; skipped) echo "⏭️";; cancelled) echo "🚫";; *) echo "⚠️";; esac; }
+
+          # Récupérer le log complet du job unity-ios
+          JOB_ID=$(gh api "repos/${{ github.repository }}/actions/runs/${{ github.run_id }}/jobs" \
+            --jq '.jobs[] | select(.name=="unity-ios") | .id' || true)
+          if [ -n "${JOB_ID:-}" ]; then
+            gh api "repos/${{ github.repository }}/actions/jobs/$JOB_ID/logs" > logs/unity_job.log 2>/dev/null || true
+          fi
+          touch logs/unity_job.log
+
+          N_CS=$(grep -cE 'error CS[0-9]+' logs/unity_job.log || true)
+          CS_LINES=$(grep -oE '[^ ]+\([0-9]+,[0-9]+\): error CS[0-9]+: .*' logs/unity_job.log | sort -u | head -n 40 || true)
+          LIC_LINES=$(grep -iE 'license|activation|serial|unauthorized|two.?factor' logs/unity_job.log | grep -viE 'MIT|Apache|BSD' | sort -u | head -n 15 || true)
+          DISK_LINES=$(grep -iE 'No space left on device' logs/unity_job.log | head -n 3 || true)
+          BUILD_ERR=$(grep -iE 'Build failed|BuildFailedException|Aborting batchmode|Scripts have compiler errors' logs/unity_job.log | sort -u | head -n 10 || true)
+
+          {
+            echo "## Rapport du workflow"
+            echo ""
+            echo "| Job | Résultat |"
+            echo "|---|---|"
+            echo "| rip (APK → projet Unity) | $(icon "$R_RIP") $R_RIP |"
+            echo "| unity-ios (Unity → projet Xcode) | $(icon "$R_UNITY") $R_UNITY |"
+            echo "| xcode-ipa (IPA non signé) | $(icon "$R_IPA") $R_IPA |"
+            echo ""
+            echo "### Diagnostic du build Unity"
+            if [ -n "$DISK_LINES" ]; then echo "- 💾 **Disque plein** détecté."; fi
+            if [ -n "$LIC_LINES" ]; then echo "- 🔑 Lignes liées à la **licence** :"; echo '```'; echo "$LIC_LINES"; echo '```'; fi
+            echo "- 🧩 Erreurs de compilation C# (\`error CS\`) : **$N_CS**"
+            if [ -n "$CS_LINES" ]; then echo '```'; echo "$CS_LINES"; echo '```'; fi
+            if [ -n "$BUILD_ERR" ]; then echo "- Messages d'échec Unity :"; echo '```'; echo "$BUILD_ERR"; echo '```'; fi
+            if [ "$R_UNITY" = "success" ]; then echo ""; echo "🎉 Build Unity réussi : le lien Gofile du projet Xcode est dans le résumé du job \`unity-ios\`."; fi
+            echo ""
+            echo "_Log complet dans l'artifact \`unity-log\` en bas de la page._"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: unity-log
+          path: logs/
+          if-no-files-found: warn
