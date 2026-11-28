@@ -526,7 +526,7 @@ jobs:
             xargs -0 -r sed -i '1s/^\xEF\xBB\xBF//'
 
       # ----------------------------------------------------------
-      # CORRECTIFS DE COMPILATION (erreurs CS0104 / CS0110 / CS0227)
+      # CORRECTIFS DE COMPILATION (erreurs CS0104 / CS0110 / CS0227 / CS0079 / CS0571)
       # ----------------------------------------------------------
 
       - name: Correctif CompressionLevel (CS0104)
@@ -645,6 +645,103 @@ jobs:
           for i, l in enumerate(s.splitlines()[:40], 1):
               print(f"{i:3}: {l}")
           PY
+
+      - name: Correctif Debug ambigu (CS0104)
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          python3 - <<'PY'
+          import glob, re
+
+          root = "src/ExportedProject/Assets"
+          n = 0
+          for p in glob.glob(root + "/**/*.cs", recursive=True):
+              try:
+                  s = open(p, encoding="utf-8-sig", errors="ignore").read()
+              except Exception:
+                  continue
+              if (re.search(r'^\s*using\s+System\.Diagnostics\s*;', s, re.M)
+                      and re.search(r'^\s*using\s+UnityEngine\s*;', s, re.M)
+                      and not re.search(r'using\s+Debug\s*=', s)):
+                  with open(p, "w", encoding="utf-8") as f:
+                      f.write("using Debug = UnityEngine.Debug;\n" + s)
+                  n += 1
+          print("Fichiers corrigés (Debug) :", n)
+          PY
+
+      - name: Correctif OnlineSettings.downloaded (CS0079)
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          python3 - <<'PY'
+          import glob, re, sys
+
+          root = "src/ExportedProject/Assets"
+          files = glob.glob(root + "/**/OnlineSettings.cs", recursive=True)
+          if not files:
+              print("OnlineSettings.cs introuvable, rien à faire")
+              sys.exit(0)
+
+          path = files[0]
+          s = open(path, encoding="utf-8-sig").read()
+
+          print("=== AVANT (lignes contenant 'downloaded') ===")
+          for i, l in enumerate(s.splitlines(), 1):
+              if "downloaded" in l:
+                  print(f"{i:4}: {l}")
+
+          m = re.search(
+              r'((?:public|internal|private|protected)\s+)?((?:static\s+)?)event\s+([^;{=]+?)\s+downloaded\b\s*(;|\{)',
+              s)
+
+          if m:
+              acc = m.group(1) or ""
+              st = m.group(2) or ""
+              typ = m.group(3)
+              end = m.end()
+              if m.group(4) == "{":
+                  depth = 0
+                  j = m.end() - 1
+                  while j < len(s):
+                      if s[j] == "{":
+                          depth += 1
+                      elif s[j] == "}":
+                          depth -= 1
+                          if depth == 0:
+                              break
+                      j += 1
+                  end = j + 1
+              new = f"{acc}{st}{typ} downloaded;"
+              s = s[:m.start()] + new + s[end:]
+              print("Remplacé par :", new)
+          else:
+              print("Déclaration 'event ... downloaded' non trouvée")
+
+          with open(path, "w", encoding="utf-8") as f:
+              f.write(s)
+
+          print("=== APRES (lignes contenant 'downloaded') ===")
+          for i, l in enumerate(s.splitlines(), 1):
+              if "downloaded" in l:
+                  print(f"{i:4}: {l}")
+          PY
+
+      - name: Correctif accesseurs get_ explicites (CS0571)
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          find src/ExportedProject/Assets -name '*.cs' -print0 |
+            xargs -0 -r sed -i -E \
+              's/\.get_(syboAnalyticsUserId|deviceModel|deviceName|operatingSystem|processorType|graphicsDeviceName)\(\)/.\1/g'
+
+          F=$(find src/ExportedProject/Assets -name SecretPopup.cs | head -n1)
+          if [ -n "$F" ]; then
+            sed -i -E 's/\.get_([A-Za-z_][A-Za-z0-9_]*)\(\)/.\1/g' "$F"
+            grep -n 'get_' "$F" || echo "Plus aucun get_ dans SecretPopup.cs"
+          fi
 
       # ----------------------------------------------------------
       # OVERLAY DE DIAGNOSTIC (affiche les erreurs dans le jeu)
@@ -962,6 +1059,14 @@ jobs:
           if [ "$UNITY_EXIT" != "0" ]; then
             echo "=== Erreurs de compilation C# ==="
             grep -E 'error CS[0-9]+' logs/unity_build.log | sort -u | head -n 60 || true
+            echo "=== Contexte des erreurs CS0029 / CS0079 / CS0571 / autres ==="
+            grep -oE 'Assets/[^()]+\.cs\([0-9]+,[0-9]+\): error CS(0029|0079|0571|0103|0117|0119|0246|0266|1061|1503)' logs/unity_build.log | sort -u | head -n 30 |
+              while IFS= read -r E; do
+                F="src/ExportedProject/${E%%(*}"
+                L=$(echo "$E" | sed -E 's/.*\(([0-9]+),.*/\1/')
+                echo "--- $E"
+                awk -v s=$((L>4?L-4:1)) -v e=$((L+3)) 'NR>=s && NR<=e {print NR": "$0}' "$F" || true
+              done || true
             echo "=== Fin du log ==="
             tail -n 60 logs/unity_build.log || true
             echo "::error::Compilation Unity échouée"
