@@ -1,4 +1,4 @@
-name: Barcelona Apk to ipa 2
+name: Barcelona 2 - AssetRipper → Unity iOS → Xcode → IPA
 
 on:
   workflow_dispatch:
@@ -198,9 +198,7 @@ jobs:
 
           		public static bool startupFinished { get; private set; }
 
-          		private void Awake()
-          		{
-          		}
+          		private void Awake() { }
 
           		private void Start()
           		{
@@ -242,7 +240,112 @@ jobs:
           	}
           }
           EOF
-          echo "LoadLevelCtrl forcé écrit :"
+          echo "LoadLevelCtrl forcé écrit"
+          head -n 15 "$F"
+
+      - name: Correctif 6 - Force Factories init
+        run: |
+          set -euo pipefail
+          F="src/ExportedProject/Assets/Scripts/Assembly-CSharp/Factories.cs"
+          mkdir -p "$(dirname "$F")"
+          cat > "$F" << 'EOF'
+          using System;
+          using SYBO.Components.Utilities;
+          using SYBO.Subway.Info;
+          using UnityEngine;
+
+          public class Factories : SingletonMonoBehaviour<Factories>
+          {
+          	[Serializable]
+          	private class AssetBundleMapping
+          	{
+          		[Serializable]
+          		public class StringArray
+          		{
+          			public string[] Strings;
+          		}
+
+          		[HideInInspector]
+          		public string CharacterTypeName;
+
+          		private Characters.CharacterId? _parsedId;
+
+          		[EnumToString(typeof(Characters.CharacterId))]
+          		[SerializeField]
+          		private string _serializedCharacter;
+
+          		public string[] DefaultAssetBundleNames;
+          		public StringArray[] OutfitAssetBundleNames;
+
+          		public Characters.CharacterId characterId
+          		{
+          			get { return Characters.CharacterId.slick; }
+          			set { }
+          		}
+
+          		public string[] GetAllAssetBundleNames()
+          		{
+          			return new string[0];
+          		}
+
+          		public string[] GetAssetBundleNamesForOutfit(int outfit, bool includeIdles)
+          		{
+          			return new string[0];
+          		}
+          	}
+
+          	[SerializeField]
+          	private AssetBundleMapping[] _assetBundleMappings;
+
+          	public Action OnLateUpdate;
+
+          	public AssetBundleFactory<CharacterCustomizationBundle> CharacterCustomizationBundle { get; private set; }
+          	public AssetBundleFactory<CharacterIdlesBundle> CharacterIdlesBundle { get; private set; }
+          	public AssetBundleFactory<CharacterAssetsBundle> CharacterAssetsBundle { get; private set; }
+          	public AssetBundleFactory<Material> MaterialFactory { get; private set; }
+          	public AssetBundleFactory<Texture2D> TextureFactory { get; private set; }
+
+          	protected override void SubclassInitialize()
+          	{
+          		Debug.Log("[Factories] Force init (AssetRipper stub bypass)");
+
+          		try
+          		{
+          			CharacterCustomizationBundle = new AssetBundleFactory<CharacterCustomizationBundle>();
+          			CharacterIdlesBundle = new AssetBundleFactory<CharacterIdlesBundle>();
+          			CharacterAssetsBundle = new AssetBundleFactory<CharacterAssetsBundle>();
+          			MaterialFactory = new AssetBundleFactory<Material>();
+          			TextureFactory = new AssetBundleFactory<Texture2D>();
+          		}
+          		catch (Exception e)
+          		{
+          			Debug.LogWarning("[Factories] Impossible de créer les factories : " + e.Message);
+          		}
+          	}
+
+          	private void LateUpdate()
+          	{
+          		if (OnLateUpdate != null)
+          			OnLateUpdate();
+          	}
+
+          	public bool IsAssetBundleInUse(string assetBundleName)
+          	{
+          		return false;
+          	}
+
+          	public string[] GetReferencedAssetBundleNames(Characters.CharacterId characterId)
+          	{
+          		return new string[0];
+          	}
+
+          	public string[] GetReferencedAssetBundleNames(Characters.CharacterId characterId, int theme, bool includeIdles)
+          	{
+          		return new string[0];
+          	}
+          }
+          EOF
+          echo "Factories forcé écrit"
           head -n 20 "$F"
 
       - name: Sources de chargement (LoadLevelCtrl, HouseKeeper, Factories) -> Gofile
