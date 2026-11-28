@@ -1,4 +1,4 @@
-name: Barcelona - AssetRipper → Unity iOS → Xcode → IPA + Il2CppDump
+name: Barcelona 2 - AssetRipper → Unity iOS → Xcode → IPA + Il2CppDump
 
 on:
   workflow_dispatch:
