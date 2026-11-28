@@ -1,0 +1,204 @@
+name: Compare Unity data (APK Barcelona vs IPA Zurich)
+
+on:
+  workflow_dispatch:
+    inputs:
+      apk_url:
+        description: "APK Barcelona 1.105.0"
+        required: true
+        default: "https://www.mediafire.com/file/jvvycnn8ogxftgd/Barcelona+by+randomkzn.apk/file"
+      ipa_zurich:
+        description: "IPA Zurich 1.105.0"
+        required: true
+        default: "https://www.mediafire.com/file/5rnd1h5otffeerr/Zurich-1.105.0.ipa/file"
+
+jobs:
+  compare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      APK_URL: ${{ github.event.inputs.apk_url }}
+      IPA_URL: ${{ github.event.inputs.ipa_zurich }}
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Installer UnityPy
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install UnityPy
+          python -c "import UnityPy; print('UnityPy', getattr(UnityPy, '__version__', 'version inconnue'))"
+
+      - name: Télécharger et extraire les data.unity3d
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          cat > getdirect.py <<'PY'
+          import re, sys
+          m = re.search(r"""https://download[0-9]*\.mediafire\.com/[^"' ]+""", sys.stdin.read())
+          print(m.group(0) if m else "")
+          PY
+          fetch() {
+            local url="$1" dest="$2" direct
+            if echo "$url" | grep -q 'mediafire\.com'; then
+              direct=$(curl -sL -A "Mozilla/5.0" "$url" | python3 getdirect.py)
+            else
+              direct="$url"
+            fi
+            [ -n "$direct" ] || { echo "::error::Lien direct introuvable : $url"; return 1; }
+            curl -sL -A "Mozilla/5.0" -o "$dest" "$direct"
+            unzip -tq "$dest" >/dev/null || { echo "::error::Archive invalide : $dest"; return 1; }
+          }
+          fetch "$APK_URL" apk.zip
+          fetch "$IPA_URL" ipa.zip
+          unzip -q -o apk.zip 'assets/bin/Data/data.unity3d' -d apk_x
+          unzip -q -o ipa.zip 'Payload/*/Data/data.unity3d' -d ipa_x
+          find apk_x ipa_x -name data.unity3d -exec ls -lh {} \;
+
+      - name: Comparer
+        run: |
+          cat > compare.py <<'PY'
+          import collections, glob, json, os, sys, traceback
+          import UnityPy
+
+          NAMED = ("Mesh", "Material", "Texture2D", "Shader", "AudioClip",
+                   "AnimationClip", "Sprite", "Font", "AnimatorController")
+          SHADER_SAMPLE = 300
+
+          def find(pattern):
+              r = sorted(glob.glob(pattern, recursive=True))
+              return r[0] if r else None
+
+          def obj_name(o):
+              try:
+                  n = o.peek_name()
+                  if n:
+                      return n
+              except Exception:
+                  pass
+              try:
+                  return o.read().m_Name
+              except Exception:
+                  return None
+
+          def summarize(path):
+              env = UnityPy.load(path)
+              types = collections.Counter()
+              names = {t: set() for t in NAMED}
+              scripts = set()
+              tex_fmt = collections.Counter()
+              shader_plat = collections.Counter()
+              shaders_read = 0
+              errors = collections.Counter()
+              for o in env.objects:
+                  t = o.type.name
+                  types[t] += 1
+                  try:
+                      if t == "MonoScript":
+                          s = o.read()
+                          scripts.add("%s|%s|%s" % (s.m_AssemblyName, s.m_Namespace, s.m_ClassName))
+                      elif t == "Texture2D":
+                          d = o.read()
+                          if d.m_Name:
+                              names[t].add(d.m_Name)
+                          f = d.m_TextureFormat
+                          tex_fmt[getattr(f, "name", str(f))] += 1
+                      elif t == "Shader" and shaders_read < SHADER_SAMPLE:
+                          shaders_read += 1
+                          d = o.read()
+                          if getattr(d, "m_Name", None):
+                              names[t].add(d.m_Name)
+                          plats = getattr(d, "m_Platforms", None)
+                          if plats is None:
+                              plats = getattr(d, "platforms", None)
+                          if plats is None:
+                              errors["shader: attribut plateformes absent"] += 1
+                          else:
+                              for p in plats:
+                                  shader_plat[int(p)] += 1
+                      elif t in NAMED:
+                          nm = obj_name(o)
+                          if nm:
+                              names[t].add(nm)
+                  except Exception as e:
+                      errors["%s: %s" % (t, type(e).__name__)] += 1
+              return {"types": types, "names": names, "scripts": scripts,
+                      "tex_fmt": tex_fmt, "shader_plat": shader_plat,
+                      "shaders_read": shaders_read, "errors": errors}
+
+          paths = {"APK": find("apk_x/**/data.unity3d"), "ZURICH": find("ipa_x/**/data.unity3d")}
+          res, fail = {}, {}
+          for k, p in paths.items():
+              if not p:
+                  fail[k] = "data.unity3d introuvable"
+                  continue
+              try:
+                  res[k] = summarize(p)
+              except Exception:
+                  fail[k] = traceback.format_exc()[-1500:]
+
+          L = ["# Comparaison data.unity3d : APK Barcelona vs IPA Zurich", "",
+               "UnityPy %s" % getattr(UnityPy, "__version__", "version inconnue"), ""]
+          for k, v in fail.items():
+              L += ["**ECHEC %s**" % k, "```", v, "```", ""]
+
+          if "APK" in res and "ZURICH" in res:
+              a, z = res["APK"], res["ZURICH"]
+
+              L += ["## Objets par type (top 30)", "", "| type | APK | Zurich |", "|---|---|---|"]
+              tn = set(a["types"]) | set(z["types"])
+              for t in sorted(tn, key=lambda x: -max(a["types"][x], z["types"][x]))[:30]:
+                  L.append("| %s | %d | %d |" % (t, a["types"][t], z["types"][t]))
+              L.append("| TOTAL | %d | %d |" % (sum(a["types"].values()), sum(z["types"].values())))
+
+              sa, sz = a["scripts"], z["scripts"]
+              common = sa & sz
+              L += ["", "## Scripts (MonoScript, assembly|namespace|classe)", "",
+                    "- APK : %d | Zurich : %d | communs : %d" % (len(sa), len(sz), len(common)),
+                    "- APK seulement : %d | Zurich seulement : %d" % (len(sa - sz), len(sz - sa)),
+                    "", "APK seulement (60 premiers) :", "```"] + sorted(sa - sz)[:60] + ["```",
+                    "", "Zurich seulement (60 premiers) :", "```"] + sorted(sz - sa)[:60] + ["```"]
+
+              L += ["", "## Noms d'assets par type", ""]
+              for t in NAMED:
+                  na, nz = a["names"][t], z["names"][t]
+                  L += ["### %s : APK %d | Zurich %d | communs %d" % (t, len(na), len(nz), len(na & nz)),
+                        "APK seulement (25) : " + ", ".join(sorted(na - nz)[:25]),
+                        "Zurich seulement (25) : " + ", ".join(sorted(nz - na)[:25]), ""]
+
+              L += ["## Formats de texture", "",
+                    "- APK : " + json.dumps(dict(a["tex_fmt"].most_common(12))),
+                    "- Zurich : " + json.dumps(dict(z["tex_fmt"].most_common(12))), "",
+                    "## Plateformes de shaders (entiers bruts, %d shaders lus par fichier au maximum)" % SHADER_SAMPLE, "",
+                    "- APK : " + json.dumps(dict(a["shader_plat"])),
+                    "- Zurich : " + json.dumps(dict(z["shader_plat"])), "",
+                    "## Erreurs de lecture", "",
+                    "- APK : " + json.dumps(dict(a["errors"])),
+                    "- Zurich : " + json.dumps(dict(z["errors"]))]
+
+              dump = {k: {"types": dict(v["types"]),
+                          "scripts": sorted(v["scripts"]),
+                          "names": {t: sorted(s) for t, s in v["names"].items()},
+                          "tex_fmt": dict(v["tex_fmt"]),
+                          "shader_plat": dict(v["shader_plat"]),
+                          "errors": dict(v["errors"])} for k, v in res.items()}
+              with open("out/summary.json", "w", encoding="utf-8") as f:
+                  json.dump(dump, f)
+
+          text = "\n".join(L)
+          with open("out/compare.md", "w", encoding="utf-8") as f:
+              f.write(text)
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as f:
+              f.write(text[:900000])
+          print(text[:20000])
+          sys.exit(1 if fail else 0)
+          PY
+          python compare.py
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: compare-unity-data
+          path: out/
+          if-no-files-found: warn
