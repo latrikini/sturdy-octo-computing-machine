@@ -958,32 +958,63 @@ jobs:
           print("\n".join(lines))
           PY
 
-      - name: Diagnostic sources plateforme (DeviceUtility / user data path)
+      - name: Pont DeviceUtility iOS (no platform bridge / user data path)
         shell: bash
         run: |
-          set +e
-          R=src/ExportedProject/Assets
+          set -euo pipefail
 
-          echo "=== Fichiers DeviceUtility / EnvironmentUtility ==="
-          find "$R" \( -name 'DeviceUtility*.cs' -o -name 'EnvironmentUtility.cs' \) -print |
-            while IFS= read -r F; do
-              echo "##### $F"
-              head -n 250 "$F"
-            done
+          python3 - <<'PY'
+          import glob, os, re, sys
 
-          echo "=== 'no platform bridge' ==="
-          grep -rn -B20 -A10 --include='*.cs' "no platform bridge" "$R" | head -n 200
+          root = "src/ExportedProject/Assets"
 
-          echo "=== 'Could not get user data path' ==="
-          grep -rn -B25 -A10 --include='*.cs' "Could not get user data path" "$R" | head -n 200
+          sim = glob.glob(root + "/**/DeviceUtilitySimulated.cs", recursive=True)
+          dev = glob.glob(root + "/**/Plugins/DeviceUtility/DeviceUtility.cs", recursive=True)
+          if not sim or not dev:
+              print("::error::DeviceUtilitySimulated.cs ou DeviceUtility.cs introuvable")
+              sys.exit(1)
 
-          echo "=== Fichiers avec PlatformBridge ==="
-          grep -rln --include='*.cs' "PlatformBridge" "$R" | head -n 40
+          # 1) DeviceUtilityIOS = copie de DeviceUtilitySimulated adaptée à iOS
+          s = open(sim[0], encoding="utf-8-sig").read()
+          s = s.replace("DeviceUtilitySimulated", "DeviceUtilityIOS")
 
-          echo "=== Fichiers Plugins iOS ==="
-          find "$R" -path '*Plugins*' -maxdepth 6 | head -n 60
+          def set_body(src, name, value):
+              pat = re.compile(r'(public\s+string\s+' + name + r'\(\)\s*\{)[^{}]*(\})')
+              new, n = pat.subn(lambda m: m.group(1) + " return " + value + "; " + m.group(2), src, count=1)
+              print(name, "->", "OK" if n else "NON TROUVE")
+              return new
 
-          exit 0
+          s = set_body(s, "GetUserDataPath", "Application.persistentDataPath")
+          s = set_body(s, "GetCachePath", "Application.temporaryCachePath")
+          s = set_body(s, "GetBundleIdentifier", "Application.identifier")
+          s = set_body(s, "GetBundleVersion", "Application.version")
+
+          pat = re.compile(r'(public\s+string\s+GetOSIdentifier\(\)\s*\{).*?default:\s*return\s+"other";\s*\}\s*\}', re.S)
+          s, n = pat.subn(lambda m: m.group(1) + ' return "ios"; }', s, count=1)
+          print("GetOSIdentifier ->", "OK" if n else "NON TROUVE")
+
+          out = os.path.join(os.path.dirname(sim[0]), "DeviceUtilityIOS.cs")
+          with open(out, "w", encoding="utf-8") as f:
+              f.write(s)
+          print("Créé :", out)
+
+          # 2) DeviceUtility.Init : ajouter le cas iOS
+          d = open(dev[0], encoding="utf-8-sig").read()
+          pat = re.compile(r'(case\s+RuntimePlatform\.Android\s*:\s*_platformBridge\s*=\s*DeviceUtilityAndroid\.CreatePlugin\(\)\s*;\s*break\s*;)')
+          d, n = pat.subn(lambda m: m.group(1) + "\n\t\t\tcase RuntimePlatform.IPhonePlayer:\n\t\t\t\t_platformBridge = DeviceUtilityIOS.CreatePlugin();\n\t\t\t\tbreak;", d, count=1)
+          print("DeviceUtility.Init ->", "OK" if n else "NON TROUVE")
+          with open(dev[0], "w", encoding="utf-8") as f:
+              f.write(d)
+
+          # 3) EnvironmentUtility : identifiant de plateforme
+          for p in glob.glob(root + "/**/EnvironmentUtility.cs", recursive=True):
+              e = open(p, encoding="utf-8-sig").read()
+              e2 = e.replace('ActiveTargetPlatformString = "android"', 'ActiveTargetPlatformString = "ios"')
+              if e2 != e:
+                  with open(p, "w", encoding="utf-8") as f:
+                      f.write(e2)
+                  print("ActiveTargetPlatformString -> ios")
+          PY
 
       # ----------------------------------------------------------
       # OVERLAY DE DIAGNOSTIC (affiche les erreurs dans le jeu)
