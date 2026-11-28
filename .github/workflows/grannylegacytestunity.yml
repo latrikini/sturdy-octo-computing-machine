@@ -9,7 +9,7 @@ on:
         default: "https://archive.org/download/sybo-subway-surf-android/074%20Subway%20Surfers%202014%201.92.0%20%281071%29.zip"
         type: string
       unity_version:
-        description: "Version Unity à utiliser si le projet exporté n'en indique pas (Unity 4 : pas de ProjectVersion.txt)"
+        description: "Version Unity (image Docker) à essayer en premier ; sert aussi si le projet n'indique aucune version"
         required: false
         default: "2019.4.40f1"
         type: string
@@ -720,12 +720,27 @@ jobs:
             'm_EditorVersion: \K\S+' \
             src/ExportedProject/ProjectSettings/ProjectVersion.txt)
 
-          IMAGE="unityci/editor:ubuntu-${VER}-ios-3"
+          echo "Version Unity du projet : $VER"
 
-          echo "Unity version : $VER"
-          echo "Docker image : $IMAGE"
+          # La version d'origine (ex. 5.6.3p1) n'a souvent pas d'image Docker.
+          # On essaie donc plusieurs versions récentes, dans l'ordre.
+          # Le projet garde sa version d'origine : Unity le mettra à niveau.
+          IMAGE=""
+          for V in "$VER" "$UNITY_VERSION" 2021.3.45f1 2021.3.33f1 2021.3.16f1 2020.3.48f1 2019.4.40f1; do
+            [ -n "$V" ] || continue
+            echo "Essai de l'image : unityci/editor:ubuntu-${V}-ios-3"
+            if docker pull "unityci/editor:ubuntu-${V}-ios-3"; then
+              IMAGE="unityci/editor:ubuntu-${V}-ios-3"
+              break
+            fi
+          done
 
-          docker pull "$IMAGE"
+          [ -n "$IMAGE" ] || {
+            echo "::error::Aucune image Docker Unity iOS trouvée"
+            exit 1
+          }
+
+          echo "Docker image utilisée : $IMAGE"
 
           set +e
 
