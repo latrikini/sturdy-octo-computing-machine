@@ -122,23 +122,20 @@ jobs:
           path = sys.argv[1]
           s = open(path, encoding="utf-8-sig").read()
 
-          pattern = re.compile(
-              r'class\s+(\w+)\s*(?:<[^>]*>)?\s*:\s*(?:SafeFileSystem\.)?FileSystemEntry\b[^{]*\{')
-          out, last, patched = [], 0, []
-          for m in pattern.finditer(s):
-              name = m.group(1)
-              # fin approximative du corps : on regarde si un constructeur existe déjà
-              body = s[m.end():m.end() + 3000]
-              if re.search(r'\b' + name + r'\s*\(\s*SafeFileSystem', body):
-                  print("Constructeur déjà présent pour", name, "-> ignoré")
-                  continue
-              out.append(s[last:m.end()])
-              out.append("\n\t\t\tpublic %s(SafeFileSystem fileSystem, string path) : base(fileSystem, path)\n\t\t\t{\n\t\t\t}\n" % name)
-              last = m.end()
-              patched.append(name)
-          out.append(s[last:])
-          open(path, "w", encoding="utf-8").write("".join(out))
-          print("Classes patchées :", patched if patched else "aucune")
+          # On cible la définition de la classe FileSystemEntry elle-même
+          m = re.search(r'class\s+FileSystemEntry\b[^{]*\{', s)
+          if not m:
+              print("ERREUR: classe FileSystemEntry introuvable dans le fichier")
+              sys.exit(1)
+
+          if re.search(r'FileSystemEntry\s*\(\s*\)', s[m.end():]):
+              print("Constructeur sans argument déjà présent -> rien à faire")
+          else:
+              ctor = "\n\t\tprotected FileSystemEntry()\n\t\t{\n\t\t}\n"
+              s = s[:m.end()] + ctor + s[m.end():]
+              print("Constructeur protégé sans argument ajouté à FileSystemEntry")
+
+          open(path, "w", encoding="utf-8").write(s)
           PY
 
           cp "$F" logs/SafeFileSystem.patched.cs
@@ -173,7 +170,7 @@ jobs:
           VER=$(grep -oP 'm_EditorVersion: \K\S+' src/ExportedProject/ProjectSettings/ProjectVersion.txt)
           IMAGE="unityci/editor:ubuntu-${VER}-ios-3"
           echo "Image : $IMAGE"
-          docker pull "$IMAGE" || { echo "::error::Image introuvable : $IMAGE (voir hub.docker.com/r/unityci/editor/tags)"; exit 1; }
+          docker pull "$IMAGE" >/dev/null || { echo "::error::Image introuvable : $IMAGE (voir hub.docker.com/r/unityci/editor/tags)"; exit 1; }
 
           docker run --rm -e UNITY_EMAIL -e UNITY_PASSWORD \
             -v "$PWD/src/ExportedProject:/project" -v "$PWD/logs:/logs" "$IMAGE" bash -c '
@@ -191,9 +188,25 @@ jobs:
             '
           sudo chown -R "$USER" src logs
 
-          echo "--- licence ---";  tail -n 30 logs/license.log 2>/dev/null || true
-          echo "--- erreurs CS ---"; grep -E 'error CS[0-9]+' logs/unity_build.log 2>/dev/null | sort -u | head -n 40 || true
-          echo "--- fin du log Unity (sans warnings) ---"; grep -v 'warning CS' logs/unity_build.log 2>/dev/null | tail -n 40 || true
+          echo "--- licence ---";  tail -n 8 logs/license.log 2>/dev/null || true
+          echo "--- erreurs CS (uniques) ---"
+          grep -oE '[^ ]+\([0-9]+,[0-9]+\): error CS[0-9]+: .*' logs/unity_build.log 2>/dev/null | sort -u | head -n 40 || true
+
+          if grep -q 'error CS' logs/unity_build.log 2>/dev/null; then
+            echo "--- Fichiers concernés : extraits autour des erreurs ---"
+            for FILE in $(grep -oE 'Assets/[^ (]+\.cs' logs/unity_build.log | sort -u | head -n 5); do
+              echo "##### $FILE"
+              LINES=$(grep -oE "$FILE\\(([0-9]+)," logs/unity_build.log | grep -oE '\([0-9]+' | tr -d '(' | sort -un | head -n 5)
+              for L in $LINES; do
+                S=$((L-3)); [ "$S" -lt 1 ] && S=1
+                echo "  -- autour de la ligne $L --"
+                sed -n "${S},$((L+3))p" "src/ExportedProject/$FILE" | cat -A | sed 's/\$$//' | head -n 10
+              done
+            done
+          fi
+
+          echo "--- fin du log Unity (sans warnings) ---"
+          grep -v 'warning CS' logs/unity_build.log 2>/dev/null | tail -n 15 || true
 
           [ -d src/ExportedProject/build/iOS ] || { echo "::error::Pas de projet Xcode généré (licence ou erreurs de compilation)"; exit 1; }
 
@@ -294,12 +307,12 @@ jobs:
           fi
           touch logs/unity_job.log
 
-          N_CS=$(grep -E 'error CS[0-9]+' logs/unity_job.log | sort -u | wc -l || true)
           CS_LINES=$(grep -oE '[^ ]+\([0-9]+,[0-9]+\): error CS[0-9]+: .*' logs/unity_job.log | sort -u | head -n 40 || true)
+          if [ -n "$CS_LINES" ]; then N_CS=$(echo "$CS_LINES" | wc -l); else N_CS=0; fi
           LIC_LINES=$(grep -iE 'Activation processed|ASSIGN_SEAT|SameMachine|unauthorized|two.?factor|verification|login failed' logs/unity_job.log | sort -u | head -n 10 || true)
           DISK_LINES=$(grep -iE 'No space left on device' logs/unity_job.log | head -n 3 || true)
           DOCKER_LINES=$(grep -iE 'Image introuvable|manifest unknown|pull access denied' logs/unity_job.log | sort -u | head -n 5 || true)
-          BUILD_ERR=$(grep -iE 'Build failed|BuildFailedException|Aborting batchmode|Scripts have compiler errors|Pas de projet Xcode' logs/unity_job.log | sort -u | head -n 10 || true)
+          BUILD_ERR=$(grep -iE 'Build failed|BuildFailedException|Aborting batchmode|Scripts have compiler errors|Pas de projet Xcode|ERREUR:' logs/unity_job.log | sort -u | head -n 10 || true)
 
           {
             echo "## Rapport du workflow"
@@ -316,7 +329,7 @@ jobs:
             if [ -n "$LIC_LINES" ]; then echo "- 🔑 **Licence** :"; echo '```'; echo "$LIC_LINES"; echo '```'; fi
             echo "- 🧩 Erreurs de compilation C# (\`error CS\`) : **$N_CS**"
             if [ -n "$CS_LINES" ]; then echo '```'; echo "$CS_LINES"; echo '```'; fi
-            if [ -n "$BUILD_ERR" ]; then echo "- Messages d'échec Unity :"; echo '```'; echo "$BUILD_ERR"; echo '```'; fi
+            if [ -n "$BUILD_ERR" ]; then echo "- Messages d'échec :"; echo '```'; echo "$BUILD_ERR"; echo '```'; fi
             if [ "$R_UNITY" = "success" ]; then echo ""; echo "🎉 Build Unity réussi : le lien Gofile du projet Xcode est dans le résumé du job \`unity-ios\`."; fi
             echo ""
             echo "_Logs complets dans les artifacts \`unity-log\` et \`unity-build-logs\`._"
