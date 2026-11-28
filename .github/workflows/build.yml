@@ -173,6 +173,38 @@ jobs:
                   print("erreur :", rel, e)
           PY
 
+      - name: Sources de chargement (LoadLevelCtrl, HouseKeeper, Factories) -> Gofile
+        run: |
+          set +e
+          mkdir -p logs
+          OUT=logs/sources_chargement.txt
+          : > "$OUT"
+          echo "--- Assets/ (racine) ---" >> "$OUT"
+          ls -la src/ExportedProject/Assets >> "$OUT" 2>&1
+          echo "" >> "$OUT"
+          echo "--- StreamingAssets dans l'export ---" >> "$OUT"
+          find src -ipath '*StreamingAssets*' | head -n 80 >> "$OUT"
+          echo "" >> "$OUT"
+          echo "--- Scenes (.unity) ---" >> "$OUT"
+          find src -name '*.unity' >> "$OUT"
+          echo "" >> "$OUT"
+          for N in LoadLevelCtrl HouseKeeper Factories; do
+            for F in $(find src -type f -name "$N.cs"); do
+              echo "================ $F ================" >> "$OUT"
+              cat "$F" >> "$OUT"
+              echo "" >> "$OUT"
+            done
+          done
+          ls -lh "$OUT"
+          RESP=$(curl -s -F "file=@$OUT" https://upload.gofile.io/uploadfile)
+          LINK=$(echo "$RESP" | jq -r '.data.downloadPage // empty')
+          if [ -n "$LINK" ]; then
+            echo "### 📄 Sources de chargement : $LINK" >> "$GITHUB_STEP_SUMMARY"
+            echo "Lien Gofile : $LINK"
+          else
+            echo "Gofile échoué : $RESP"
+          fi
+
       - name: Ajouter l'overlay de logs sur l'écran (debug + envoi Gofile)
         if: ${{ github.event.inputs.debug_overlay == 'true' }}
         run: |
@@ -269,6 +301,36 @@ jobs:
                   }
               }
 
+              static void DumpFields(System.Text.StringBuilder sb, UE.MonoBehaviour mb)
+              {
+                  var t = mb.GetType();
+                  sb.AppendLine(">>> ETAT de " + t.FullName + " (objet " + mb.gameObject.name + ", enabled=" + mb.enabled + ")");
+                  var flags = System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.Static
+                            | System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic
+                            | System.Reflection.BindingFlags.DeclaredOnly;
+                  for (var c = t; c != null && c != typeof(UE.MonoBehaviour); c = c.BaseType)
+                  {
+                      foreach (var f in c.GetFields(flags))
+                      {
+                          string v;
+                          try
+                          {
+                              object o = f.GetValue(f.IsStatic ? null : (object)mb);
+                              if (o == null) v = "null";
+                              else if (o is UE.Object) v = "{UE:" + ((UE.Object)o).name + "}";
+                              else if (o is System.Collections.ICollection) v = o.GetType().Name + " count=" + ((System.Collections.ICollection)o).Count;
+                              else
+                              {
+                                  v = o.ToString();
+                                  if (v.Length > 120) v = v.Substring(0, 120) + "...";
+                              }
+                          }
+                          catch (System.Exception ex) { v = "<erreur " + ex.GetType().Name + ">"; }
+                          sb.AppendLine("   " + (f.IsStatic ? "static " : "") + f.FieldType.Name + " " + f.Name + " = " + v);
+                      }
+                  }
+              }
+
               void Snapshot()
               {
                   if (path == null) return;
@@ -291,6 +353,16 @@ jobs:
                       DumpDir(sb, UE.Application.streamingAssetsPath, "StreamingAssets");
                       DumpDir(sb, UE.Application.persistentDataPath, "persistentData");
 
+                      sb.AppendLine("Scenes du build : " + UE.SceneManagement.SceneManager.sceneCountInBuildSettings);
+                      for (int bi = 0; bi < UE.SceneManagement.SceneManager.sceneCountInBuildSettings; bi++)
+                          sb.AppendLine("   [" + bi + "] " + UE.SceneManagement.SceneUtility.GetScenePathByBuildIndex(bi));
+                      foreach (var mb2 in UE.Object.FindObjectsOfType<UE.MonoBehaviour>())
+                      {
+                          if (mb2 == null) continue;
+                          string tn = mb2.GetType().Name;
+                          if (tn == "LoadLevelCtrl" || tn == "HouseKeeper" || tn == "Factories")
+                              DumpFields(sb, mb2);
+                      }
                       var all = UE.Object.FindObjectsOfType<UE.MonoBehaviour>();
                       sb.AppendLine("MonoBehaviours actifs : " + all.Length);
                       int n = 0;
