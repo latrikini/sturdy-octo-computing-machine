@@ -97,20 +97,53 @@ jobs:
           mkdir -p src logs && unzip -q export.zip -d src
           cat src/ExportedProject/ProjectSettings/ProjectVersion.txt
 
-      - name: Corriger l'erreur CompressionLevel (CS0104)
+      - name: Correctif 1 - CompressionLevel (CS0104)
         run: |
           set -euo pipefail
           F="src/ExportedProject/Assets/Scripts/Assembly-CSharp/Kiloo/Common/Backend/Cloud/CloudServer2.cs"
-          if [ ! -f "$F" ]; then
-            echo "::error::Fichier introuvable : $F"
-            find src -name 'CloudServer2.cs'
-            exit 1
-          fi
-          # retirer un éventuel BOM puis ajouter l'alias en première ligne
+          [ -f "$F" ] || { echo "::error::Fichier introuvable : $F"; find src -name 'CloudServer2.cs'; exit 1; }
           sed -i '1s/^\xEF\xBB\xBF//' "$F"
           sed -i '1i using CompressionLevel = Ionic.Zlib.CompressionLevel;' "$F"
-          echo "--- début du fichier corrigé ---"
-          head -n 5 "$F"
+          head -n 3 "$F"
+
+      - name: Correctif 2 - SafeFileSystem (CS7036)
+        run: |
+          set -euo pipefail
+          F="src/ExportedProject/Assets/Scripts/Assembly-CSharp/Kiloo/Common/Utility/SafeFileSystem.cs"
+          [ -f "$F" ] || { echo "::error::Fichier introuvable : $F"; find src -name 'SafeFileSystem.cs'; exit 1; }
+          mkdir -p logs
+          cp "$F" logs/SafeFileSystem.orig.cs
+
+          echo "=============== SafeFileSystem.cs AVANT patch ==============="
+          cat -n "$F"
+
+          python3 - "$F" <<'PY'
+          import re, sys
+          path = sys.argv[1]
+          s = open(path, encoding="utf-8-sig").read()
+
+          pattern = re.compile(
+              r'class\s+(\w+)\s*(?:<[^>]*>)?\s*:\s*(?:SafeFileSystem\.)?FileSystemEntry\b[^{]*\{')
+          out, last, patched = [], 0, []
+          for m in pattern.finditer(s):
+              name = m.group(1)
+              # fin approximative du corps : on regarde si un constructeur existe déjà
+              body = s[m.end():m.end() + 3000]
+              if re.search(r'\b' + name + r'\s*\(\s*SafeFileSystem', body):
+                  print("Constructeur déjà présent pour", name, "-> ignoré")
+                  continue
+              out.append(s[last:m.end()])
+              out.append("\n\t\t\tpublic %s(SafeFileSystem fileSystem, string path) : base(fileSystem, path)\n\t\t\t{\n\t\t\t}\n" % name)
+              last = m.end()
+              patched.append(name)
+          out.append(s[last:])
+          open(path, "w", encoding="utf-8").write("".join(out))
+          print("Classes patchées :", patched if patched else "aucune")
+          PY
+
+          cp "$F" logs/SafeFileSystem.patched.cs
+          echo "=============== SafeFileSystem.cs APRÈS patch ==============="
+          cat -n "$F"
 
       - name: Ajouter le script de build
         run: |
@@ -160,7 +193,7 @@ jobs:
 
           echo "--- licence ---";  tail -n 30 logs/license.log 2>/dev/null || true
           echo "--- erreurs CS ---"; grep -E 'error CS[0-9]+' logs/unity_build.log 2>/dev/null | sort -u | head -n 40 || true
-          echo "--- fin du log Unity ---"; tail -n 40 logs/unity_build.log 2>/dev/null || true
+          echo "--- fin du log Unity (sans warnings) ---"; grep -v 'warning CS' logs/unity_build.log 2>/dev/null | tail -n 40 || true
 
           [ -d src/ExportedProject/build/iOS ] || { echo "::error::Pas de projet Xcode généré (licence ou erreurs de compilation)"; exit 1; }
 
@@ -263,7 +296,7 @@ jobs:
 
           N_CS=$(grep -E 'error CS[0-9]+' logs/unity_job.log | sort -u | wc -l || true)
           CS_LINES=$(grep -oE '[^ ]+\([0-9]+,[0-9]+\): error CS[0-9]+: .*' logs/unity_job.log | sort -u | head -n 40 || true)
-          LIC_LINES=$(grep -iE 'Activation processed|ASSIGN_SEAT|unauthorized|two.?factor|verification|login failed' logs/unity_job.log | sort -u | head -n 10 || true)
+          LIC_LINES=$(grep -iE 'Activation processed|ASSIGN_SEAT|SameMachine|unauthorized|two.?factor|verification|login failed' logs/unity_job.log | sort -u | head -n 10 || true)
           DISK_LINES=$(grep -iE 'No space left on device' logs/unity_job.log | head -n 3 || true)
           DOCKER_LINES=$(grep -iE 'Image introuvable|manifest unknown|pull access denied' logs/unity_job.log | sort -u | head -n 5 || true)
           BUILD_ERR=$(grep -iE 'Build failed|BuildFailedException|Aborting batchmode|Scripts have compiler errors|Pas de projet Xcode' logs/unity_job.log | sort -u | head -n 10 || true)
