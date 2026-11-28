@@ -1,4 +1,4 @@
-name: Barcelona - AssetRipper → Unity iOS → Xcode
+name: Barcelona - AssetRipper → Unity iOS → Xcode → IPA
 
 on:
   workflow_dispatch:
@@ -7,10 +7,6 @@ on:
         description: "Lien MediaFire (ou direct) de l'APK"
         required: true
         default: "https://www.mediafire.com/file/jvvycnn8ogxftgd/Barcelona+by+randomkzn.apk/file"
-      build_ipa:
-        description: "Compiler aussi un IPA non signé sur macOS"
-        type: boolean
-        default: false
 
 jobs:
   # =========================================================
@@ -167,7 +163,7 @@ jobs:
                       UnityEngine.Debug.Log("CIBUILD: result = " + report.summary.result + " | errors = " + report.summary.totalErrors + " | warnings = " + report.summary.totalWarnings);
                       foreach (var step in report.steps)
                           foreach (var msg in step.messages)
-                              if (msg.type == LogType.Error || msg.type == LogType.Exception)
+                              if (msg.type == UnityEngine.LogType.Error || msg.type == UnityEngine.LogType.Exception)
                                   UnityEngine.Debug.Log("CIBUILD-ERROR: [" + step.name + "] " + msg.content);
                       EditorApplication.Exit(report.summary.result == BuildResult.Succeeded ? 0 : 1);
                   }
@@ -256,7 +252,7 @@ jobs:
           name: xcode-project
           path: xcode_project.zip
 
-      - name: Upload Gofile
+      - name: Upload Gofile (projet Xcode)
         run: |
           RESP=$(curl -s -F "file=@xcode_project.zip" https://upload.gofile.io/uploadfile)
           LINK=$(echo "$RESP" | jq -r '.data.downloadPage // empty')
@@ -267,7 +263,6 @@ jobs:
   # =========================================================
   xcode-ipa:
     needs: unity-ios
-    if: ${{ github.event.inputs.build_ipa == 'true' }}
     runs-on: macos-latest
     timeout-minutes: 90
     steps:
@@ -295,12 +290,13 @@ jobs:
             CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
             archive 2>&1 | tee out/xcodebuild.log | tail -n 60
 
-      - name: Créer l'IPA non signé
+      - name: Créer l'IPA non signé (Barcelona By Randu)
         run: |
           set -euo pipefail
           APP=$(find out/Barcelona.xcarchive/Products/Applications -maxdepth 1 -name '*.app' | head -n1)
-          mkdir -p Payload && cp -R "$APP" Payload/
-          zip -qry out/Barcelona-unsigned.ipa Payload
+          [ -n "$APP" ] || { echo "::error::Aucun .app dans l'archive"; exit 1; }
+          rm -rf Payload && mkdir -p Payload && cp -R "$APP" Payload/
+          zip -qry "out/Barcelona By Randu.ipa" Payload
           ls -lh out/
 
       - uses: actions/upload-artifact@v4
@@ -309,11 +305,14 @@ jobs:
           name: ipa-and-logs
           path: out/
 
-      - name: Upload Gofile
+      - name: Upload Gofile (Barcelona By Randu.ipa)
         run: |
-          RESP=$(curl -s -F "file=@out/Barcelona-unsigned.ipa" https://upload.gofile.io/uploadfile)
+          set -euo pipefail
+          RESP=$(curl -s -F "file=@out/Barcelona By Randu.ipa;filename=Barcelona By Randu.ipa" https://upload.gofile.io/uploadfile)
           LINK=$(echo "$RESP" | jq -r '.data.downloadPage // empty')
-          [ -n "$LINK" ] && echo "### 📱 IPA non signé : $LINK" >> "$GITHUB_STEP_SUMMARY"
+          [ -n "$LINK" ] || { echo "::error::Gofile échoué : $RESP"; exit 1; }
+          echo "### 📱 Barcelona By Randu (IPA non signé) : $LINK" >> "$GITHUB_STEP_SUMMARY"
+          echo "$LINK"
 
   # =========================================================
   report:
@@ -356,7 +355,7 @@ jobs:
             echo "|---|---|"
             echo "| rip (APK → projet Unity) | $(icon "$R_RIP") $R_RIP |"
             echo "| unity-ios (Unity → projet Xcode) | $(icon "$R_UNITY") $R_UNITY |"
-            echo "| xcode-ipa (IPA non signé) | $(icon "$R_IPA") $R_IPA |"
+            echo "| xcode-ipa (Barcelona By Randu.ipa) | $(icon "$R_IPA") $R_IPA |"
             echo ""
             echo "### Diagnostic du build Unity"
             if [ -n "$DISK_LINES" ]; then echo "- 💾 **Disque plein** détecté."; fi
@@ -367,6 +366,7 @@ jobs:
             if [ -n "$CIB_LINES" ]; then echo "- 🏗️ **Résultat du build Unity** :"; echo '```'; echo "$CIB_LINES"; echo '```'; fi
             if [ -n "$BUILD_ERR" ]; then echo "- Messages d'échec :"; echo '```'; echo "$BUILD_ERR"; echo '```'; fi
             if [ "$R_UNITY" = "success" ]; then echo ""; echo "🎉 Build Unity réussi : le lien Gofile du projet Xcode est dans le résumé du job \`unity-ios\`."; fi
+            if [ "$R_IPA" = "success" ]; then echo "📱 IPA **Barcelona By Randu** prêt : le lien Gofile est dans le résumé du job \`xcode-ipa\`."; fi
             echo ""
             echo "_Logs complets dans les artifacts \`unity-log\` et \`unity-build-logs\`._"
           } >> "$GITHUB_STEP_SUMMARY"
