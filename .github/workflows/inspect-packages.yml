@@ -1,0 +1,155 @@
+name: Inspect APK + IPA (backend, Unity, bundles)
+
+on:
+  workflow_dispatch:
+    inputs:
+      apk_url:
+        description: "APK Barcelona 1.105.0"
+        required: true
+        default: "https://www.mediafire.com/file/jvvycnn8ogxftgd/Barcelona+by+randomkzn.apk/file"
+      ipa_barcelona:
+        description: "IPA Barcelona officiel 1.107.0"
+        required: true
+        default: "https://archive.org/download/sybo-subway-surf-ios/120%20Subway%20Surfers%202014%201.107.0%20%28832309897%29.ipa"
+      ipa_zurich:
+        description: "IPA Zurich 1.105.0"
+        required: true
+        default: "https://www.mediafire.com/file/5rnd1h5otffeerr/Zurich-1.105.0.ipa/file"
+      ipa_miami:
+        description: "IPA Miami 1.105.0"
+        required: true
+        default: "https://www.mediafire.com/file/6wz5c8953yf08jw/Miami1.105.0.ipa/file"
+
+jobs:
+  inspect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: apk-barcelona-1.105.0, kind: apk, input: apk_url }
+          - { name: ipa-barcelona-1.107.0, kind: ipa, input: ipa_barcelona }
+          - { name: ipa-zurich-1.105.0,    kind: ipa, input: ipa_zurich }
+          - { name: ipa-miami-1.105.0,     kind: ipa, input: ipa_miami }
+    env:
+      URL: ${{ github.event.inputs[matrix.input] }}
+      NAME: ${{ matrix.name }}
+      KIND: ${{ matrix.kind }}
+    steps:
+      - name: Télécharger
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          if echo "$URL" | grep -q 'mediafire\.com'; then
+            DIRECT=$(curl -sL -A "Mozilla/5.0" "$URL" | grep -oP 'https://download[0-9]*\.mediafire\.com/[^"'"'"' ]+' | head -n1 || true)
+          else
+            DIRECT="$URL"
+          fi
+          [ -n "$DIRECT" ] || { echo "::error::Lien direct introuvable pour $NAME"; exit 1; }
+          curl -sL -A "Mozilla/5.0" -o pkg.bin "$DIRECT"
+          unzip -tq pkg.bin >/dev/null || { echo "::error::Archive invalide pour $NAME (lien mort ou page HTML ?)"; exit 1; }
+          unzip -l pkg.bin > "out/$NAME.listing.txt"
+          ls -lh pkg.bin
+
+      - name: Analyser
+        run: |
+          python3 - "$NAME" "$KIND" <<'PY'
+          import os, re, sys, struct, zipfile, plistlib
+
+          name, kind = sys.argv[1], sys.argv[2]
+          z = zipfile.ZipFile("pkg.bin")
+          names = z.namelist()
+          out = []
+          def add(s=""): out.append(s)
+          def has(suffix): return [n for n in names if n.endswith(suffix)]
+
+          add("== %s (%s) ==" % (name, kind))
+          add("taille : %.1f Mo, %d entrees" % (os.path.getsize("pkg.bin") / 1e6, len(names)))
+
+          base = None
+          if kind == "ipa":
+              p = next((n for n in names if re.fullmatch(r"Payload/[^/]+\.app/Info\.plist", n)), None)
+              if not p:
+                  add("ERREUR : Info.plist introuvable")
+              else:
+                  base = p[:-len("Info.plist")]
+                  info = plistlib.loads(z.read(p))
+                  for k in ("CFBundleIdentifier", "CFBundleShortVersionString", "CFBundleVersion",
+                            "MinimumOSVersion", "CFBundleExecutable"):
+                      add("%s : %s" % (k, info.get(k)))
+                  exe = info.get("CFBundleExecutable")
+                  if exe and (base + exe) in names:
+                      head = z.read(base + exe)[:8]
+                      magic = head[:4]
+                      if magic == b"\xcf\xfa\xed\xfe":
+                          arch = "Mach-O 64 bits, cputype=0x%08x" % struct.unpack("<I", head[4:8])[0]
+                      elif magic == b"\xce\xfa\xed\xfe":
+                          arch = "Mach-O 32 bits, cputype=0x%08x" % struct.unpack("<I", head[4:8])[0]
+                      elif magic == b"\xca\xfe\xba\xbe":
+                          arch = "Mach-O fat (plusieurs architectures)"
+                      else:
+                          arch = "magic inattendu " + magic.hex()
+                      add("binaire principal : %s | %.1f Mo" % (arch, z.getinfo(base + exe).file_size / 1e6))
+                  uf = [n for n in names if n.endswith("UnityFramework.framework/UnityFramework")]
+                  add("UnityFramework.framework : %s" % (uf[0] if uf else "absent"))
+
+          mono = has("Data/Managed/Assembly-CSharp.dll")
+          meta = has("global-metadata.dat")
+          add("Assembly-CSharp.dll : %s" % (mono if mono else "absent"))
+          add("global-metadata.dat : %s" % (meta if meta else "absent"))
+          if kind == "apk":
+              libs = [n for n in names if n.startswith("lib/")]
+              add("lib/ : %s" % (libs if libs else "absent"))
+          if mono:
+              verdict = "Mono (code C# en DLL, decompilable)"
+          elif meta:
+              verdict = "IL2CPP (code compile en natif)"
+          else:
+              verdict = "inconnu"
+          add("VERDICT BACKEND : " + verdict)
+
+          ggm = has("Data/globalgamemanagers")
+          ver = "non trouvee"
+          if ggm:
+              data = z.read(ggm[0])[:3000000]
+              m = re.search(rb"\b\d{1,4}\.\d+\.\d+[fpb]\d+\b", data)
+              if m:
+                  ver = m.group(0).decode()
+          add("version Unity : %s (%s)" % (ver, ggm[0] if ggm else "globalgamemanagers absent"))
+
+          root = base if (kind == "ipa" and base) else ("assets/" if kind == "apk" else "")
+          agg = {}
+          for i in z.infolist():
+              if i.is_dir() or not i.filename.startswith(root):
+                  continue
+              k = "/".join(i.filename[len(root):].split("/")[:2])
+              c, s = agg.get(k, (0, 0))
+              agg[k] = (c + 1, s + i.file_size)
+          add("")
+          add("contenu par dossier (fichiers, Mo) sous %s :" % (root or "/"))
+          for k, (c, s) in sorted(agg.items(), key=lambda kv: -kv[1][1])[:25]:
+              add("   %-45s %6d  %8.1f" % (k, c, s / 1e6))
+
+          bund = [n for n in names if n.lower().endswith((".unity3d", ".bundle", ".assetbundle", ".ab"))]
+          add("")
+          add("asset bundles : %d" % len(bund))
+          for n in bund[:15]:
+              add("   " + n)
+          bar = [n for n in names if "barcelona" in n.lower()]
+          add("noms contenant 'barcelona' : %d" % len(bar))
+          for n in bar[:25]:
+              add("   " + n)
+
+          text = "\n".join(out)
+          open("out/%s.report.txt" % name, "w", encoding="utf-8").write(text)
+          print(text)
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as f:
+              f.write("```\n" + text + "\n```\n")
+          PY
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: report-${{ matrix.name }}
+          path: out/
