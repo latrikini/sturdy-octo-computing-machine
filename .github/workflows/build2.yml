@@ -1,4 +1,4 @@
-name: Barcelona 2-  AssetRipper to Unity iOS to Xcode IPA + IL2CPP Dump
+name: Barcelona2 - AssetRipper to Unity iOS to Xcode IPA + IL2CPP Dump
 
 on:
   workflow_dispatch:
@@ -1219,6 +1219,9 @@ jobs:
     runs-on: macos-latest
     timeout-minutes: 90
 
+    outputs:
+      gofile_url: ${{ steps.gofile.outputs.url }}
+
     steps:
       - name: Télécharger projet Xcode
         uses: actions/download-artifact@v4
@@ -1282,9 +1285,55 @@ jobs:
 
           cp -R "$APP" Payload/
 
-          zip -qry "out/Barcelona By Randu.ipa" Payload
+          zip -qry "out/Barcelona Apk by latrik.ipa" Payload
 
           ls -lh out/
+
+      - name: Upload IPA sur GoFile
+        id: gofile
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          IPA="out/Barcelona Apk by latrik.ipa"
+
+          [ -f "$IPA" ] || {
+            echo "::error::IPA introuvable"
+            exit 1
+          }
+
+          RESP=""
+          for i in 1 2 3; do
+            RESP=$(curl -fsS --retry 2 \
+              -F "file=@${IPA}" \
+              https://upload.gofile.io/uploadfile || true)
+
+            if [ "$(echo "$RESP" | jq -r '.status // empty')" = "ok" ]; then
+              break
+            fi
+
+            echo "Tentative $i échouée : $RESP"
+            sleep 5
+          done
+
+          echo "$RESP" > out/gofile_response.json
+
+          URL=$(echo "$RESP" | jq -r '.data.downloadPage // empty')
+
+          [ -n "$URL" ] || {
+            echo "::error::Upload GoFile échoué"
+            exit 1
+          }
+
+          echo "url=$URL" >> "$GITHUB_OUTPUT"
+
+          echo "Lien GoFile : $URL"
+
+          {
+            echo "## IPA : Barcelona Apk by latrik"
+            echo ""
+            echo "$URL"
+          } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload IPA et logs
         if: always()
@@ -1319,6 +1368,7 @@ jobs:
       R_IL2CPP: ${{ needs.il2cpp-dump.result }}
       R_UNITY: ${{ needs.unity-ios.result }}
       R_IPA: ${{ needs.xcode-ipa.result }}
+      R_GOFILE: ${{ needs.xcode-ipa.outputs.gofile_url }}
 
     steps:
       - name: Générer le rapport
@@ -1344,6 +1394,12 @@ jobs:
             echo "| Unity iOS | $(icon "$R_UNITY") $R_UNITY |"
             echo "| Xcode IPA | $(icon "$R_IPA") $R_IPA |"
             echo ""
+            if [ -n "$R_GOFILE" ]; then
+              echo "## Téléchargement IPA (Barcelona Apk by latrik)"
+              echo ""
+              echo "$R_GOFILE"
+              echo ""
+            fi
             echo "## Artefacts disponibles"
             echo ""
             echo "- unity-export"
