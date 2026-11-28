@@ -79,6 +79,9 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 120
     steps:
+      # Le checkout doit être le tout premier step (sinon il efface les fichiers téléchargés)
+      - uses: actions/checkout@v4
+
       - name: Libérer de l'espace disque
         run: |
           df -h /
@@ -116,6 +119,7 @@ jobs:
           unityVersion: auto
           buildName: Barcelona
           allowDirtyBuild: true
+          versioning: None
 
       - name: Zip du projet Xcode
         run: |
@@ -201,7 +205,6 @@ jobs:
           mkdir -p logs
           icon() { case "$1" in success) echo "✅";; failure) echo "❌";; skipped) echo "⏭️";; cancelled) echo "🚫";; *) echo "⚠️";; esac; }
 
-          # Récupérer le log complet du job unity-ios
           JOB_ID=$(gh api "repos/${{ github.repository }}/actions/runs/${{ github.run_id }}/jobs" \
             --jq '.jobs[] | select(.name=="unity-ios") | .id' || true)
           if [ -n "${JOB_ID:-}" ]; then
@@ -213,6 +216,7 @@ jobs:
           CS_LINES=$(grep -oE '[^ ]+\([0-9]+,[0-9]+\): error CS[0-9]+: .*' logs/unity_job.log | sort -u | head -n 40 || true)
           LIC_LINES=$(grep -iE 'license|activation|serial|unauthorized|two.?factor' logs/unity_job.log | grep -viE 'MIT|Apache|BSD' | sort -u | head -n 15 || true)
           DISK_LINES=$(grep -iE 'No space left on device' logs/unity_job.log | head -n 3 || true)
+          GIT_LINES=$(grep -iE 'fatal:|git rev-parse|exit code 128' logs/unity_job.log | sort -u | head -n 5 || true)
           BUILD_ERR=$(grep -iE 'Build failed|BuildFailedException|Aborting batchmode|Scripts have compiler errors' logs/unity_job.log | sort -u | head -n 10 || true)
 
           {
@@ -226,6 +230,7 @@ jobs:
             echo ""
             echo "### Diagnostic du build Unity"
             if [ -n "$DISK_LINES" ]; then echo "- 💾 **Disque plein** détecté."; fi
+            if [ -n "$GIT_LINES" ]; then echo "- 🌿 Erreur **git** :"; echo '```'; echo "$GIT_LINES"; echo '```'; fi
             if [ -n "$LIC_LINES" ]; then echo "- 🔑 Lignes liées à la **licence** :"; echo '```'; echo "$LIC_LINES"; echo '```'; fi
             echo "- 🧩 Erreurs de compilation C# (\`error CS\`) : **$N_CS**"
             if [ -n "$CS_LINES" ]; then echo '```'; echo "$CS_LINES"; echo '```'; fi
