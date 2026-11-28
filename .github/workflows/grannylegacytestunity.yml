@@ -13,6 +13,11 @@ on:
         required: false
         default: "2021.3.45f1"
         type: string
+      reuse_export_run_id:
+        description: "Optionnel : numéro d'un run précédent (dans son URL) dont on réutilise l'export Unity. Saute le téléchargement et AssetRipper."
+        required: false
+        default: ""
+        type: string
       debug_overlay:
         description: "Activer l'overlay de diagnostic dans le jeu"
         type: boolean
@@ -37,13 +42,22 @@ jobs:
     timeout-minutes: 20
 
     outputs:
-      backend: ${{ steps.detect.outputs.backend }}
+      backend: ${{ steps.detect.outputs.backend || steps.reuse.outputs.backend }}
 
     env:
       APK_URL: ${{ inputs.apk_url }}
+      REUSE_RUN: ${{ inputs.reuse_export_run_id }}
 
     steps:
+      - name: Mode réutilisation de l'export
+        id: reuse
+        if: ${{ inputs.reuse_export_run_id != '' }}
+        run: |
+          echo "backend=mono" >> "$GITHUB_OUTPUT"
+          echo "Réutilisation de l'export du run $REUSE_RUN (APK et AssetRipper ignorés)"
+
       - name: Télécharger et vérifier l'APK
+        if: ${{ inputs.reuse_export_run_id == '' }}
         shell: bash
         run: |
           set -euo pipefail
@@ -61,7 +75,28 @@ jobs:
             exit 1
           }
 
-          curl -fL --retry 3 -A "Mozilla/5.0" -o download.bin "$DIRECT"
+          echo "Téléchargement : $DIRECT"
+
+          # aria2 = plusieurs connexions en parallèle (bien plus rapide sur archive.org)
+          sudo apt-get install -y -qq aria2 >/dev/null 2>&1 || true
+
+          if command -v aria2c >/dev/null 2>&1; then
+            aria2c -x 8 -s 8 -k 4M \
+              --max-tries=5 --retry-wait=3 \
+              --connect-timeout=30 --timeout=60 \
+              --summary-interval=15 --console-log-level=warn \
+              --user-agent="Mozilla/5.0" \
+              -o download.bin "$DIRECT" ||
+            curl -fL --retry 5 --retry-all-errors \
+              --connect-timeout 30 --speed-limit 20000 --speed-time 60 \
+              -A "Mozilla/5.0" -o download.bin "$DIRECT"
+          else
+            curl -fL --retry 5 --retry-all-errors \
+              --connect-timeout 30 --speed-limit 20000 --speed-time 60 \
+              -A "Mozilla/5.0" -o download.bin "$DIRECT"
+          fi
+
+          ls -lh download.bin
 
           unzip -tq download.bin >/dev/null || {
             echo "::error::Le fichier téléchargé n'est pas un APK/ZIP valide (page HTML ?)"
@@ -102,6 +137,7 @@ jobs:
 
       - name: Détecter le backend (Mono / IL2CPP)
         id: detect
+        if: ${{ inputs.reuse_export_run_id == '' }}
         shell: bash
         run: |
           set -euo pipefail
@@ -159,6 +195,7 @@ jobs:
           zip -qr ../managed-dlls.zip .
 
       - name: Upload APK (partagé avec les autres jobs)
+        if: ${{ inputs.reuse_export_run_id == '' }}
         uses: actions/upload-artifact@v4
         with:
           name: apk
@@ -181,7 +218,7 @@ jobs:
   rip:
     name: AssetRipper
     needs: detect
-    if: ${{ needs.detect.outputs.backend == 'mono' }}
+    if: ${{ needs.detect.outputs.backend == 'mono' && inputs.reuse_export_run_id == '' }}
     runs-on: ubuntu-latest
     timeout-minutes: 60
 
@@ -428,7 +465,7 @@ jobs:
   unity-ios:
     name: Unity iOS Build
     needs: [detect, rip]
-    if: ${{ needs.detect.outputs.backend == 'mono' }}
+    if: ${{ !cancelled() && needs.detect.outputs.backend == 'mono' && (needs.rip.result == 'success' || needs.rip.result == 'skipped') }}
     runs-on: ubuntu-latest
     timeout-minutes: 150
 
@@ -449,10 +486,19 @@ jobs:
 
           df -h /
 
-      - name: Télécharger export Unity
+      - name: Télécharger export Unity (ce run)
+        if: ${{ inputs.reuse_export_run_id == '' }}
         uses: actions/download-artifact@v4
         with:
           name: unity-export
+
+      - name: Télécharger export Unity (run précédent)
+        if: ${{ inputs.reuse_export_run_id != '' }}
+        uses: actions/download-artifact@v4
+        with:
+          name: unity-export
+          run-id: ${{ inputs.reuse_export_run_id }}
+          github-token: ${{ github.token }}
 
       - name: Décompresser projet
         shell: bash
@@ -478,6 +524,116 @@ jobs:
         run: |
           find src/ExportedProject/Assets -name '*.cs' -print0 |
             xargs -0 -r sed -i '1s/^\xEF\xBB\xBF//'
+
+      # ----------------------------------------------------------
+      # CORRECTIFS DE COMPILATION (erreurs CS0104 / CS0110 / CS0227)
+      # ----------------------------------------------------------
+
+      - name: Correctif CompressionLevel (CS0104)
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          F=$(find src/ExportedProject/Assets -name CloudServer2.cs | head -n1)
+
+          if [ -z "$F" ]; then
+            echo "::warning::CloudServer2.cs introuvable"
+            exit 0
+          fi
+
+          if ! grep -q 'using CompressionLevel =' "$F"; then
+            sed -i '1i using CompressionLevel = Ionic.Zlib.CompressionLevel;' "$F"
+          fi
+
+          head -n 3 "$F"
+
+      - name: Correctif unsafe (CS0227)
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          # Méthode 1 : fichier de réponse du compilateur
+          printf -- '-unsafe\n' > src/ExportedProject/Assets/csc.rsp
+
+          # Méthode 2 : réglage Player Settings (si la clé existe déjà)
+          PS=src/ExportedProject/ProjectSettings/ProjectSettings.asset
+          if [ -f "$PS" ] && grep -q 'allowUnsafeCode:' "$PS"; then
+            sed -i 's/allowUnsafeCode: .*/allowUnsafeCode: 1/' "$PS"
+          fi
+
+          grep -n 'allowUnsafeCode' "$PS" || true
+
+      - name: Correctif EnvironmentUtility (CS0110)
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          python3 - <<'PY'
+          import glob, re, sys
+
+          root = "src/ExportedProject/Assets"
+          files = glob.glob(root + "/**/EnvironmentUtility.cs", recursive=True)
+
+          if not files:
+              print("EnvironmentUtility.cs introuvable, rien à faire")
+              sys.exit(0)
+
+          path = files[0]
+          with open(path, encoding="utf-8-sig") as f:
+              s = f.read()
+
+          print("=== EnvironmentUtility.cs AVANT (30 premières lignes) ===")
+          print("\n".join(s.splitlines()[:30]))
+
+          m = re.search(
+              r'^([ \t]*)((?:public|internal|private|protected)\s+)?const\s+([\w\.]+)\s+ActiveTargetPlatform\s*=\s*([^;]+);',
+              s, re.M)
+
+          if not m:
+              print("Déclaration 'const ... ActiveTargetPlatform' non trouvée")
+              sys.exit(0)
+
+          indent, access, typ = m.group(1), m.group(2) or "", m.group(3)
+          simple = typ.split(".")[-1]
+
+          member = None
+          for cs in glob.glob(root + "/**/*.cs", recursive=True):
+              try:
+                  t = open(cs, encoding="utf-8-sig", errors="ignore").read()
+              except Exception:
+                  continue
+              em = re.search(r'enum\s+' + re.escape(simple) + r'\b[^{]*\{([^}]*)\}', t)
+              if em:
+                  names = []
+                  for part in em.group(1).split(","):
+                      part = part.strip()
+                      if not part:
+                          continue
+                      n = re.split(r'[=\s]', part)[0]
+                      if re.match(r'^\w+$', n):
+                          names.append(n)
+                  ios = [n for n in names if re.search(r'ios|iphone|apple', n, re.I)]
+                  member = (ios or names or [None])[0]
+                  print("Enum", simple, "membres :", names, "-> choix :", member)
+                  break
+
+          if member:
+              new = f"{indent}{access}const {typ} ActiveTargetPlatform = {typ}.{member};"
+          elif simple in ("string", "String"):
+              new = f'{indent}{access}const string ActiveTargetPlatform = "iOS";'
+          elif simple in ("int", "Int32"):
+              new = f"{indent}{access}const int ActiveTargetPlatform = 0;"
+          else:
+              new = f"{indent}{access}static readonly {typ} ActiveTargetPlatform = default({typ});"
+
+          s = s[:m.start()] + new + s[m.end():]
+
+          with open(path, "w", encoding="utf-8") as f:
+              f.write(s)
+
+          print("=== Ligne remplacée par ===")
+          print(new)
+          PY
 
       # ----------------------------------------------------------
       # OVERLAY DE DIAGNOSTIC (affiche les erreurs dans le jeu)
