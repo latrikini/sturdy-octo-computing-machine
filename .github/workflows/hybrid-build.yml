@@ -1,0 +1,190 @@
+name: Hybrid IPA (base Zurich iOS + contenu Barcelona APK) - EXPERIMENTAL
+
+on:
+  workflow_dispatch:
+    inputs:
+      apk_url:
+        description: "APK Barcelona 1.105.0"
+        required: true
+        default: "https://www.mediafire.com/file/jvvycnn8ogxftgd/Barcelona+by+randomkzn.apk/file"
+      ipa_zurich:
+        description: "IPA Zurich 1.105.0 (base iOS)"
+        required: true
+        default: "https://www.mediafire.com/file/5rnd1h5otffeerr/Zurich-1.105.0.ipa/file"
+
+jobs:
+  hybrid:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      APK_URL: ${{ github.event.inputs.apk_url }}
+      IPA_URL: ${{ github.event.inputs.ipa_zurich }}
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Installer UnityPy
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install UnityPy
+          python -c "import UnityPy; print('UnityPy', getattr(UnityPy, '__version__', 'version inconnue'))"
+
+      - name: Télécharger et extraire
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          cat > getdirect.py <<'PY'
+          import re, sys
+          m = re.search(r"""https://download[0-9]*\.mediafire\.com/[^"' ]+""", sys.stdin.read())
+          print(m.group(0) if m else "")
+          PY
+          fetch() {
+            local url="$1" dest="$2" direct
+            if echo "$url" | grep -q 'mediafire\.com'; then
+              direct=$(curl -sL -A "Mozilla/5.0" "$url" | python3 getdirect.py)
+            else
+              direct="$url"
+            fi
+            [ -n "$direct" ] || { echo "::error::Lien direct introuvable : $url"; return 1; }
+            curl -sL -A "Mozilla/5.0" -o "$dest" "$direct"
+            unzip -tq "$dest" >/dev/null || { echo "::error::Archive invalide : $dest"; return 1; }
+          }
+          fetch "$APK_URL" apk.zip
+          fetch "$IPA_URL" ipa.zip
+          unzip -q -o apk.zip \
+            'assets/bin/Data/data.unity3d' \
+            'assets/bin/Data/sharedassets1.resource' \
+            'assets/bin/Data/resources.resource' -d apk_x
+          unzip -q -o ipa.zip -d ipa_x
+          ls -l apk_x/assets/bin/Data
+          ls -d ipa_x/Payload/*.app
+
+      - name: Remplacer les shaders de l'APK par ceux de Zurich (Metal)
+        run: |
+          cat > patch.py <<'PY'
+          import glob, os, sys
+          import UnityPy
+
+          def pick(pattern):
+              r = sorted(glob.glob(pattern, recursive=True))
+              if not r:
+                  raise SystemExit("introuvable : " + pattern)
+              return r[0]
+
+          apk_p = pick("apk_x/**/data.unity3d")
+          zur_p = pick("ipa_x/Payload/*/Data/data.unity3d")
+          L = []
+
+          def log(s=""):
+              print(s)
+              L.append(s)
+
+          def finish(code):
+              with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as f:
+                  f.write("```\n" + "\n".join(L) + "\n```\n")
+              sys.exit(code)
+
+          def sname(d):
+              pf = getattr(d, "m_ParsedForm", None)
+              n = getattr(pf, "m_Name", None) if pf is not None else None
+              return n or getattr(d, "m_Name", None) or None
+
+          log("Chargement Zurich : " + zur_p)
+          zenv = UnityPy.load(zur_p)
+          Z, zdup, zunnamed = {}, [], 0
+          for o in zenv.objects:
+              if o.type.name != "Shader":
+                  continue
+              d = o.read()
+              n = sname(d)
+              if not n:
+                  zunnamed += 1
+                  continue
+              if n in Z:
+                  zdup.append(n)
+                  continue
+              Z[n] = {"raw": o.get_raw_data(), "deps": len(getattr(d, "m_Dependencies", None) or [])}
+          log("Shaders Zurich nommes : %d | sans nom : %d | doublons : %d" % (len(Z), zunnamed, len(zdup)))
+
+          log("Chargement APK : " + apk_p)
+          aenv = UnityPy.load(apk_p)
+          total = len(list(aenv.objects))
+          shaders = replaced = unnamed = 0
+          missing, deps_warn = [], []
+          for o in aenv.objects:
+              if o.type.name != "Shader":
+                  continue
+              shaders += 1
+              d = o.read()
+              n = sname(d)
+              if not n:
+                  unnamed += 1
+                  continue
+              z = Z.get(n)
+              if z is None:
+                  missing.append(n)
+                  continue
+              o.set_raw_data(z["raw"])
+              replaced += 1
+              if z["deps"]:
+                  deps_warn.append(n)
+          log("Shaders APK : %d | remplaces : %d | sans nom : %d | sans equivalent Zurich : %d"
+              % (shaders, replaced, unnamed, len(missing)))
+          if missing:
+              log("Sans equivalent (30 premiers) : " + ", ".join(sorted(missing)[:30]))
+          if deps_warn:
+              log("ATTENTION : %d shaders Zurich ont des dependances PPtr (ids possiblement incoherents) : %s"
+                  % (len(deps_warn), ", ".join(sorted(deps_warn)[:20])))
+
+          if shaders == 0 or replaced < 0.9 * shaders:
+              log("ABANDON : moins de 90 %% des shaders ont un equivalent. Aucun IPA produit.")
+              finish(1)
+
+          log("Sauvegarde du bundle (lz4)...")
+          data = aenv.file.save(packer="lz4")
+          with open("out/data.unity3d", "wb") as f:
+              f.write(data)
+          chk = len(list(UnityPy.load("out/data.unity3d").objects))
+          log("Objets avant : %d | apres relecture : %d | taille : %.1f Mo" % (total, chk, len(data) / 1e6))
+          if chk != total:
+              log("ABANDON : le nombre d'objets a change apres sauvegarde.")
+              finish(1)
+          finish(0)
+          PY
+          python patch.py
+
+      - name: Assembler l'IPA hybride
+        run: |
+          set -euo pipefail
+          APP=$(ls -d ipa_x/Payload/*.app | head -n1)
+          cp out/data.unity3d "$APP/Data/data.unity3d"
+          cp apk_x/assets/bin/Data/sharedassets1.resource "$APP/Data/sharedassets1.resource"
+          cp apk_x/assets/bin/Data/resources.resource "$APP/Data/resources.resource"
+          rm -f out/data.unity3d
+          (cd ipa_x && zip -qry "$GITHUB_WORKSPACE/out/Barcelona-hybrid.ipa" Payload)
+          ls -lh out
+          {
+            echo "### IPA hybride produit (non signe, non teste)"
+            echo "Base : Zurich. Remplaces : data.unity3d (shaders Zurich), sharedassets1.resource, resources.resource (APK)."
+            echo "Conserves de Zurich : binaire, UnityFramework, metadata, unity default resources, RuntimeInitializeOnLoads.json, ScriptingAssemblies.json."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: hybrid-ipa
+          path: out/
+          if-no-files-found: warn
+
+      - name: Upload Gofile (facultatif)
+        continue-on-error: true
+        run: |
+          RESP=$(curl -s -F "file=@out/Barcelona-hybrid.ipa" https://upload.gofile.io/uploadfile)
+          LINK=$(echo "$RESP" | jq -r '.data.downloadPage // empty')
+          if [ -n "$LINK" ]; then
+            echo "### IPA hybride : $LINK" >> "$GITHUB_STEP_SUMMARY"
+            echo "$LINK"
+          else
+            echo "Gofile a echoue : $RESP"
+          fi
