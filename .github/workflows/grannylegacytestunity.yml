@@ -958,6 +958,33 @@ jobs:
           print("\n".join(lines))
           PY
 
+      - name: Diagnostic sources plateforme (DeviceUtility / user data path)
+        shell: bash
+        run: |
+          set +e
+          R=src/ExportedProject/Assets
+
+          echo "=== Fichiers DeviceUtility / EnvironmentUtility ==="
+          find "$R" \( -name 'DeviceUtility*.cs' -o -name 'EnvironmentUtility.cs' \) -print |
+            while IFS= read -r F; do
+              echo "##### $F"
+              head -n 250 "$F"
+            done
+
+          echo "=== 'no platform bridge' ==="
+          grep -rn -B20 -A10 --include='*.cs' "no platform bridge" "$R" | head -n 200
+
+          echo "=== 'Could not get user data path' ==="
+          grep -rn -B25 -A10 --include='*.cs' "Could not get user data path" "$R" | head -n 200
+
+          echo "=== Fichiers avec PlatformBridge ==="
+          grep -rln --include='*.cs' "PlatformBridge" "$R" | head -n 40
+
+          echo "=== Fichiers Plugins iOS ==="
+          find "$R" -path '*Plugins*' -maxdepth 6 | head -n 60
+
+          exit 0
+
       # ----------------------------------------------------------
       # OVERLAY DE DIAGNOSTIC (affiche les erreurs dans le jeu)
       # ----------------------------------------------------------
