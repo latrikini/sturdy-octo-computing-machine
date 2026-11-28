@@ -229,6 +229,7 @@ jobs:
                   if (!autoDone && UE.Time.realtimeSinceStartup - startTime > 20f)
                   {
                       autoDone = true;
+                      Snapshot();
                       StartUpload();
                   }
               }
@@ -239,6 +240,75 @@ jobs:
                   StartCoroutine(Upload());
               }
 
+              void ManualSend()
+              {
+                  if (uploading) return;
+                  Snapshot();
+                  StartUpload();
+              }
+
+              static void DumpDir(System.Text.StringBuilder sb, string dir, string label)
+              {
+                  try
+                  {
+                      if (!SIO.Directory.Exists(dir)) { sb.AppendLine(label + " : ABSENT (" + dir + ")"); return; }
+                      string[] entries = SIO.Directory.GetFileSystemEntries(dir);
+                      sb.AppendLine(label + " : " + entries.Length + " entrees (" + dir + ")");
+                      int n = 0;
+                      foreach (string e in entries)
+                      {
+                          if (n++ >= 40) { sb.AppendLine("   ..."); break; }
+                          string name = SIO.Path.GetFileName(e);
+                          if (SIO.Directory.Exists(e)) sb.AppendLine("   [dossier] " + name);
+                          else sb.AppendLine("   " + name + "  " + new SIO.FileInfo(e).Length + " o");
+                      }
+                  }
+                  catch (System.Exception ex)
+                  {
+                      sb.AppendLine(label + " : erreur " + ex.Message);
+                  }
+              }
+
+              void Snapshot()
+              {
+                  if (path == null) return;
+                  var sb = new System.Text.StringBuilder();
+                  try
+                  {
+                      sb.AppendLine();
+                      sb.AppendLine("=== SNAPSHOT t=" + UE.Time.realtimeSinceStartup.ToString("F1") + "s ===");
+                      sb.AppendLine("timeScale=" + UE.Time.timeScale + " | frame=" + UE.Time.frameCount
+                          + " | fps~" + (1f / UE.Mathf.Max(0.0001f, UE.Time.unscaledDeltaTime)).ToString("F0"));
+                      sb.AppendLine("internet=" + UE.Application.internetReachability + " | langue=" + UE.Application.systemLanguage);
+                      sb.AppendLine("GPU=" + UE.SystemInfo.graphicsDeviceName + " | " + UE.SystemInfo.graphicsDeviceType);
+
+                      for (int i = 0; i < UE.SceneManagement.SceneManager.sceneCount; i++)
+                      {
+                          var sc = UE.SceneManagement.SceneManager.GetSceneAt(i);
+                          sb.AppendLine("scene[" + i + "] " + sc.name + " | loaded=" + sc.isLoaded + " | roots=" + sc.rootCount);
+                      }
+
+                      DumpDir(sb, UE.Application.streamingAssetsPath, "StreamingAssets");
+                      DumpDir(sb, UE.Application.persistentDataPath, "persistentData");
+
+                      var all = UE.Object.FindObjectsOfType<UE.MonoBehaviour>();
+                      sb.AppendLine("MonoBehaviours actifs : " + all.Length);
+                      int n = 0;
+                      foreach (var mb in all)
+                      {
+                          if (mb == null) continue;
+                          if (n++ >= 250) { sb.AppendLine("   ..."); break; }
+                          sb.AppendLine("   " + mb.GetType().FullName + " @ " + mb.gameObject.name + " (" + mb.gameObject.scene.name + ")");
+                      }
+                  }
+                  catch (System.Exception ex)
+                  {
+                      sb.AppendLine("SNAPSHOT erreur : " + ex);
+                  }
+                  try { SIO.File.AppendAllText(path, sb.ToString()); }
+                  catch (System.Exception) { }
+              }
+
               System.Collections.IEnumerator Upload()
               {
                   uploading = true;
@@ -247,7 +317,7 @@ jobs:
                   try
                   {
                       string txt = SIO.File.ReadAllText(path);
-                      if (txt.Length > 300000) txt = txt.Substring(txt.Length - 300000);
+                      if (txt.Length > 600000) txt = txt.Substring(txt.Length - 600000);
                       data = System.Text.Encoding.UTF8.GetBytes(txt);
                   }
                   catch (System.Exception e)
@@ -322,7 +392,7 @@ jobs:
                   if (UE.GUI.Button(new UE.Rect(10, top, bw, bh), show ? "LOG: ON" : "LOG: OFF", btn))
                       show = !show;
                   if (UE.GUI.Button(new UE.Rect(20 + bw, top, bw, bh), "ENVOYER", btn))
-                      StartUpload();
+                      ManualSend();
                   if (UE.GUI.Button(new UE.Rect(30 + bw * 2, top, bw, bh), "COPIER LIEN", btn))
                   {
                       if (link.Length > 0) UE.GUIUtility.systemCopyBuffer = link;
