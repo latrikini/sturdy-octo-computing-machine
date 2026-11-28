@@ -582,57 +582,68 @@ jobs:
           with open(path, encoding="utf-8-sig") as f:
               s = f.read()
 
-          print("=== EnvironmentUtility.cs AVANT (30 premières lignes) ===")
-          print("\n".join(s.splitlines()[:30]))
+          print("=== EnvironmentUtility.cs AVANT (40 premières lignes) ===")
+          for i, l in enumerate(s.splitlines()[:40], 1):
+              print(f"{i:3}: {l}")
 
-          m = re.search(
-              r'^([ \t]*)((?:public|internal|private|protected)\s+)?const\s+([\w\.]+)\s+ActiveTargetPlatform\s*=\s*([^;]+);',
-              s, re.M)
+          # Instruction complète, même sur plusieurs lignes, sans ancrage de ligne
+          pat = re.compile(
+              r'\bconst\s+([\w.<>\[\]?]+)\s+ActiveTargetPlatform\b[^;]*;', re.S)
+          m = pat.search(s)
 
-          if not m:
-              print("Déclaration 'const ... ActiveTargetPlatform' non trouvée")
-              sys.exit(0)
+          if m:
+              typ = m.group(1)
+              simple = typ.split(".")[-1]
+              value = None
 
-          indent, access, typ = m.group(1), m.group(2) or "", m.group(3)
-          simple = typ.split(".")[-1]
-
-          member = None
-          for cs in glob.glob(root + "/**/*.cs", recursive=True):
-              try:
-                  t = open(cs, encoding="utf-8-sig", errors="ignore").read()
-              except Exception:
-                  continue
-              em = re.search(r'enum\s+' + re.escape(simple) + r'\b[^{]*\{([^}]*)\}', t)
-              if em:
-                  names = []
+              for cs in glob.glob(root + "/**/*.cs", recursive=True):
+                  try:
+                      t = open(cs, encoding="utf-8-sig", errors="ignore").read()
+                  except Exception:
+                      continue
+                  em = re.search(
+                      r'enum\s+' + re.escape(simple) + r'\b[^{]*\{([^}]*)\}', t)
+                  if not em:
+                      continue
+                  members, cur = [], -1
                   for part in em.group(1).split(","):
                       part = part.strip()
-                      if not part:
+                      nm = re.match(
+                          r'^(\w+)\s*(?:=\s*(-?(?:0x[0-9A-Fa-f]+|\d+)))?', part)
+                      if not nm:
                           continue
-                      n = re.split(r'[=\s]', part)[0]
-                      if re.match(r'^\w+$', n):
-                          names.append(n)
-                  ios = [n for n in names if re.search(r'ios|iphone|apple', n, re.I)]
-                  member = (ios or names or [None])[0]
-                  print("Enum", simple, "membres :", names, "-> choix :", member)
+                      cur = int(nm.group(2), 0) if nm.group(2) else cur + 1
+                      members.append((nm.group(1), cur))
+                  ios = [x for x in members
+                         if re.search(r'ios|iphone|apple', x[0], re.I)]
+                  pick = (ios or members or [None])[0]
+                  print("Enum", simple, "->", members, "choix :", pick)
+                  if pick:
+                      value = pick[1]
                   break
 
-          if member:
-              new = f"{indent}{access}const {typ} ActiveTargetPlatform = {typ}.{member};"
-          elif simple in ("string", "String"):
-              new = f'{indent}{access}const string ActiveTargetPlatform = "iOS";'
-          elif simple in ("int", "Int32"):
-              new = f"{indent}{access}const int ActiveTargetPlatform = 0;"
-          else:
-              new = f"{indent}{access}static readonly {typ} ActiveTargetPlatform = default({typ});"
+              if value is not None:
+                  new = f"const {typ} ActiveTargetPlatform = ({typ}){value};"
+              elif simple in ("string", "String"):
+                  new = 'const string ActiveTargetPlatform = "iOS";'
+              elif simple in ("int", "Int32"):
+                  new = "const int ActiveTargetPlatform = 0;"
+              else:
+                  new = f"static readonly {typ} ActiveTargetPlatform = default({typ});"
 
-          s = s[:m.start()] + new + s[m.end():]
+              s = s[:m.start()] + new + s[m.end():]
+              print("Remplacé par :", new)
+          else:
+              # Dernier recours : toutes les const du fichier -> static readonly
+              print("Motif non trouvé : toutes les const -> static readonly")
+              s = re.sub(r'\bconst\b', 'static readonly', s)
 
           with open(path, "w", encoding="utf-8") as f:
               f.write(s)
 
-          print("=== Ligne remplacée par ===")
-          print(new)
+          print("=== EnvironmentUtility.cs APRES (40 premières lignes) ===")
+          for i, l in enumerate(s.splitlines()[:40], 1):
+              print(f"{i:3}: {l}")
           PY
 
       # ----------------------------------------------------------
