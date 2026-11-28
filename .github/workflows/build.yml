@@ -7,6 +7,10 @@ on:
         description: "Lien MediaFire (ou direct) de l'APK"
         required: true
         default: "https://www.mediafire.com/file/jvvycnn8ogxftgd/Barcelona+by+randomkzn.apk/file"
+      debug_overlay:
+        description: "Afficher les erreurs/logs du jeu à l'écran (diagnostic)"
+        type: boolean
+        default: true
 
 jobs:
   # =========================================================
@@ -168,6 +172,184 @@ jobs:
               except Exception as e:
                   print("erreur :", rel, e)
           PY
+
+      - name: Ajouter l'overlay de logs sur l'écran (debug + envoi Gofile)
+        if: ${{ github.event.inputs.debug_overlay == 'true' }}
+        run: |
+          mkdir -p src/ExportedProject/Assets
+          cat > src/ExportedProject/Assets/CIDebugOverlay.cs <<'EOF'
+          using UE = UnityEngine;
+          using SIO = System.IO;
+
+          public class CIDebugOverlay : UE.MonoBehaviour
+          {
+              static CIDebugOverlay inst;
+              readonly System.Collections.Generic.List<string> errors = new System.Collections.Generic.List<string>();
+              readonly System.Collections.Generic.List<string> logs = new System.Collections.Generic.List<string>();
+              bool show = true;
+              UE.Vector2 scroll;
+              string path;
+              string uploadStatus = "";
+              string link = "";
+              bool uploading;
+              bool autoDone;
+              float startTime;
+
+              [UE.RuntimeInitializeOnLoadMethod(UE.RuntimeInitializeLoadType.BeforeSceneLoad)]
+              static void Init()
+              {
+                  if (inst != null) return;
+                  var go = new UE.GameObject("CIDebugOverlay");
+                  DontDestroyOnLoad(go);
+                  inst = go.AddComponent<CIDebugOverlay>();
+              }
+
+              void Awake()
+              {
+                  startTime = UE.Time.realtimeSinceStartup;
+                  try
+                  {
+                      path = SIO.Path.Combine(UE.Application.persistentDataPath, "ci_log.txt");
+                      SIO.File.WriteAllText(path, "=== Barcelona By Randu - log ===\n"
+                          + "Appareil : " + UE.SystemInfo.deviceModel + " | " + UE.SystemInfo.operatingSystem + "\n"
+                          + "Unity : " + UE.Application.unityVersion + "\n\n");
+                  }
+                  catch (System.Exception) { path = null; }
+                  UE.Application.logMessageReceived += OnLog;
+              }
+
+              void OnDestroy()
+              {
+                  UE.Application.logMessageReceived -= OnLog;
+              }
+
+              void Update()
+              {
+                  // Envoi automatique 20 s après le démarrage
+                  if (!autoDone && UE.Time.realtimeSinceStartup - startTime > 20f)
+                  {
+                      autoDone = true;
+                      StartUpload();
+                  }
+              }
+
+              void StartUpload()
+              {
+                  if (uploading || path == null) return;
+                  StartCoroutine(Upload());
+              }
+
+              System.Collections.IEnumerator Upload()
+              {
+                  uploading = true;
+                  uploadStatus = "Envoi du log vers Gofile...";
+                  byte[] data = null;
+                  try
+                  {
+                      string txt = SIO.File.ReadAllText(path);
+                      if (txt.Length > 300000) txt = txt.Substring(txt.Length - 300000);
+                      data = System.Text.Encoding.UTF8.GetBytes(txt);
+                  }
+                  catch (System.Exception e)
+                  {
+                      uploadStatus = "ECHEC lecture : " + e.Message;
+                  }
+
+                  if (data != null)
+                  {
+                      var form = new UE.WWWForm();
+                      form.AddBinaryData("file", data, "barcelona_error_log.txt", "text/plain");
+                      using (var req = UE.Networking.UnityWebRequest.Post("https://upload.gofile.io/uploadfile", form))
+                      {
+                          req.timeout = 60;
+                          yield return req.SendWebRequest();
+                          if (req.result != UE.Networking.UnityWebRequest.Result.Success)
+                          {
+                              uploadStatus = "ECHEC envoi : " + req.error;
+                          }
+                          else
+                          {
+                              string body = req.downloadHandler.text;
+                              var m = System.Text.RegularExpressions.Regex.Match(body, "\"downloadPage\"\\s*:\\s*\"([^\"]+)\"");
+                              if (m.Success)
+                              {
+                                  link = m.Groups[1].Value.Replace("\\/", "/");
+                                  uploadStatus = "Log envoye.";
+                              }
+                              else
+                              {
+                                  uploadStatus = "ECHEC reponse : " + body;
+                              }
+                          }
+                      }
+                  }
+                  uploading = false;
+              }
+
+              void OnLog(string msg, string stack, UE.LogType type)
+              {
+                  string line = "[" + type + "] " + msg;
+                  bool isErr = type == UE.LogType.Error || type == UE.LogType.Exception || type == UE.LogType.Assert;
+                  lock (errors)
+                  {
+                      if (isErr)
+                      {
+                          errors.Add(line + (string.IsNullOrEmpty(stack) ? "" : "\n" + stack));
+                          if (errors.Count > 12) errors.RemoveAt(0);
+                      }
+                      else
+                      {
+                          logs.Add(line);
+                          if (logs.Count > 10) logs.RemoveAt(0);
+                      }
+                  }
+                  if (path != null)
+                  {
+                      try { SIO.File.AppendAllText(path, line + "\n" + (isErr ? stack + "\n" : "")); }
+                      catch (System.Exception) { }
+                  }
+              }
+
+              void OnGUI()
+              {
+                  int fs = UE.Mathf.Max(14, UE.Screen.height / 70);
+                  var btn = new UE.GUIStyle(UE.GUI.skin.button);
+                  btn.fontSize = fs;
+                  float top = UE.Screen.height * 0.05f;
+                  float bw = fs * 7.5f;
+                  float bh = fs * 2.4f;
+
+                  if (UE.GUI.Button(new UE.Rect(10, top, bw, bh), show ? "LOG: ON" : "LOG: OFF", btn))
+                      show = !show;
+                  if (UE.GUI.Button(new UE.Rect(20 + bw, top, bw, bh), "ENVOYER", btn))
+                      StartUpload();
+                  if (UE.GUI.Button(new UE.Rect(30 + bw * 2, top, bw, bh), "COPIER LIEN", btn))
+                  {
+                      if (link.Length > 0) UE.GUIUtility.systemCopyBuffer = link;
+                  }
+                  if (!show) return;
+
+                  var style = new UE.GUIStyle(UE.GUI.skin.label);
+                  style.fontSize = fs;
+                  style.wordWrap = true;
+                  style.normal.textColor = UE.Color.white;
+
+                  string text = uploadStatus + (link.Length > 0 ? "\nLIEN : " + link : "") + "\n\n";
+                  lock (errors)
+                  {
+                      text += "ERREURS (" + errors.Count + ")\n" + string.Join("\n---\n", errors.ToArray())
+                           + "\n\nDERNIERS LOGS\n" + string.Join("\n", logs.ToArray());
+                  }
+                  var r = new UE.Rect(10, top + bh + 10, UE.Screen.width - 20, UE.Screen.height * 0.5f);
+                  UE.GUI.Box(r, "");
+                  UE.GUILayout.BeginArea(r);
+                  scroll = UE.GUILayout.BeginScrollView(scroll);
+                  UE.GUILayout.Label(text, style);
+                  UE.GUILayout.EndScrollView();
+                  UE.GUILayout.EndArea();
+              }
+          }
+          EOF
 
       - name: Ajouter le script de build
         run: |
