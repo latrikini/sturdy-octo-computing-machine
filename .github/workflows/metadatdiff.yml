@@ -1,0 +1,98 @@
+name: Metadata diff (APK Barcelona vs IPA Zurich)
+
+on:
+  workflow_dispatch:
+    inputs:
+      apk_url:
+        description: "APK Barcelona 1.105.0"
+        required: true
+        default: "https://www.mediafire.com/file/jvvycnn8ogxftgd/Barcelona+by+randomkzn.apk/file"
+      ipa_zurich:
+        description: "IPA Zurich 1.105.0"
+        required: true
+        default: "https://www.mediafire.com/file/5rnd1h5otffeerr/Zurich-1.105.0.ipa/file"
+
+jobs:
+  diff:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      APK_URL: ${{ github.event.inputs.apk_url }}
+      IPA_URL: ${{ github.event.inputs.ipa_zurich }}
+    steps:
+      - name: Télécharger et extraire les metadata
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          cat > getdirect.py <<'PY'
+          import re, sys
+          m = re.search(r"""https://download[0-9]*\.mediafire\.com/[^"' ]+""", sys.stdin.read())
+          print(m.group(0) if m else "")
+          PY
+          fetch() {
+            local url="$1" dest="$2" direct
+            if echo "$url" | grep -q 'mediafire\.com'; then
+              direct=$(curl -sL -A "Mozilla/5.0" "$url" | python3 getdirect.py)
+            else
+              direct="$url"
+            fi
+            [ -n "$direct" ] || { echo "::error::Lien direct introuvable : $url"; return 1; }
+            curl -sL -A "Mozilla/5.0" -o "$dest" "$direct"
+            unzip -tq "$dest" >/dev/null || { echo "::error::Archive invalide : $dest"; return 1; }
+          }
+          fetch "$APK_URL" apk.zip
+          fetch "$IPA_URL" ipa.zip
+          unzip -q -o apk.zip 'assets/bin/Data/Managed/Metadata/global-metadata.dat' -d apk_x
+          unzip -q -o ipa.zip 'Payload/*/Data/Managed/Metadata/global-metadata.dat' -d ipa_x
+          find apk_x ipa_x -name global-metadata.dat -exec ls -l {} \;
+
+      - name: Comparer les tables de chaînes
+        run: |
+          cat > diff.py <<'PY'
+          import glob, os, struct, sys
+
+          def load(path):
+              d = open(path, "rb").read()
+              magic, ver = struct.unpack_from("<II", d, 0)
+              if magic != 0xFAB11BAF:
+                  raise SystemExit("magic invalide pour %s : 0x%08X" % (path, magic))
+              off, size = struct.unpack_from("<II", d, 24)
+              if size == 0 or off + size > len(d):
+                  raise SystemExit("table de chaines hors limites pour %s (off=%d size=%d len=%d)" % (path, off, size, len(d)))
+              strings = set(s.decode("utf-8", "replace") for s in d[off:off + size].split(b"\0") if s)
+              return ver, off, size, strings
+
+          def one(pattern):
+              r = sorted(glob.glob(pattern, recursive=True))
+              if not r:
+                  raise SystemExit("introuvable : " + pattern)
+              return r[0]
+
+          va, oa, sa, A = load(one("apk_x/**/global-metadata.dat"))
+          vz, oz, sz, Z = load(one("ipa_x/**/global-metadata.dat"))
+
+          only_a = sorted(A - Z)
+          only_z = sorted(Z - A)
+          L = ["# Diff des chaines de global-metadata.dat", "",
+               "- APK : version %d, table de chaines offset %d, taille %d, %d chaines uniques" % (va, oa, sa, len(A)),
+               "- Zurich : version %d, table de chaines offset %d, taille %d, %d chaines uniques" % (vz, oz, sz, len(Z)),
+               "- communes : %d | APK seulement : %d | Zurich seulement : %d" % (len(A & Z), len(only_a), len(only_z)),
+               "", "Limite : ce diff compare des noms (types, methodes, champs, etc.). Il ne prouve pas que le code des methodes est identique.",
+               "", "## APK seulement (200 premieres)", "```"] + only_a[:200] + ["```",
+               "", "## Zurich seulement (200 premieres)", "```"] + only_z[:200] + ["```"]
+          text = "\n".join(L)
+          open("out/metadata_diff.md", "w", encoding="utf-8").write(text)
+          open("out/only_apk.txt", "w", encoding="utf-8").write("\n".join(only_a))
+          open("out/only_zurich.txt", "w", encoding="utf-8").write("\n".join(only_z))
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as f:
+              f.write(text[:900000])
+          print(text[:15000])
+          PY
+          python3 diff.py
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: metadata-diff
+          path: out/
+          if-no-files-found: warn
