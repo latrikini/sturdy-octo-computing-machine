@@ -114,15 +114,11 @@ jobs:
           mkdir -p logs
           cp "$F" logs/SafeFileSystem.orig.cs
 
-          echo "=============== SafeFileSystem.cs AVANT patch ==============="
-          cat -n "$F"
-
           python3 - "$F" <<'PY'
           import re, sys
           path = sys.argv[1]
           s = open(path, encoding="utf-8-sig").read()
 
-          # On cible la définition de la classe FileSystemEntry elle-même
           m = re.search(r'class\s+FileSystemEntry\b[^{]*\{', s)
           if not m:
               print("ERREUR: classe FileSystemEntry introuvable dans le fichier")
@@ -139,13 +135,12 @@ jobs:
           PY
 
           cp "$F" logs/SafeFileSystem.patched.cs
-          echo "=============== SafeFileSystem.cs APRÈS patch ==============="
-          cat -n "$F"
 
       - name: Ajouter le script de build
         run: |
           mkdir -p src/ExportedProject/Assets/Editor
           cat > src/ExportedProject/Assets/Editor/CIBuild.cs <<'EOF'
+          using System;
           using System.IO;
           using System.Linq;
           using UnityEditor;
@@ -155,11 +150,32 @@ jobs:
           {
               public static void Build()
               {
-                  var scenes = EditorBuildSettings.scenes.Where(s => s.enabled).Select(s => s.path).ToArray();
-                  var outDir = Path.GetFullPath(Path.Combine(UnityEngine.Application.dataPath, "..", "build", "iOS"));
-                  Directory.CreateDirectory(outDir);
-                  var report = BuildPipeline.BuildPlayer(scenes, outDir, BuildTarget.iOS, BuildOptions.None);
-                  if (report.summary.result != BuildResult.Succeeded) EditorApplication.Exit(1);
+                  try
+                  {
+                      var scenes = EditorBuildSettings.scenes.Where(s => s.enabled).Select(s => s.path).ToArray();
+                      UnityEngine.Debug.Log("CIBUILD: scenes = " + scenes.Length);
+                      var outDir = Path.GetFullPath(Path.Combine(UnityEngine.Application.dataPath, "..", "build", "iOS"));
+                      Directory.CreateDirectory(outDir);
+                      var options = new BuildPlayerOptions
+                      {
+                          scenes = scenes,
+                          locationPathName = outDir,
+                          target = BuildTarget.iOS,
+                          options = BuildOptions.None
+                      };
+                      var report = BuildPipeline.BuildPlayer(options);
+                      UnityEngine.Debug.Log("CIBUILD: result = " + report.summary.result + " | errors = " + report.summary.totalErrors + " | warnings = " + report.summary.totalWarnings);
+                      foreach (var step in report.steps)
+                          foreach (var msg in step.messages)
+                              if (msg.type == LogType.Error || msg.type == LogType.Exception)
+                                  UnityEngine.Debug.Log("CIBUILD-ERROR: [" + step.name + "] " + msg.content);
+                      EditorApplication.Exit(report.summary.result == BuildResult.Succeeded ? 0 : 1);
+                  }
+                  catch (Exception e)
+                  {
+                      UnityEngine.Debug.Log("CIBUILD-EXCEPTION: " + e);
+                      EditorApplication.Exit(1);
+                  }
               }
           }
           EOF
@@ -184,31 +200,41 @@ jobs:
                 -username "$UNITY_EMAIL" -password "$UNITY_PASSWORD" \
                 -projectPath /project -buildTarget iOS \
                 -executeMethod CIBuild.Build -logFile /logs/unity_build.log
-              echo "UNITY_EXIT=$?"
+              echo $? > /logs/unity_exit.txt
             '
           sudo chown -R "$USER" src logs
 
+          UNITY_EXIT=$(cat logs/unity_exit.txt 2>/dev/null || echo "inconnu")
+          echo "=== Code de sortie Unity : $UNITY_EXIT ==="
+
           echo "--- licence ---";  tail -n 8 logs/license.log 2>/dev/null || true
+
           echo "--- erreurs CS (uniques) ---"
           grep -oE '[^ ]+\([0-9]+,[0-9]+\): error CS[0-9]+: .*' logs/unity_build.log 2>/dev/null | sort -u | head -n 40 || true
 
-          if grep -q 'error CS' logs/unity_build.log 2>/dev/null; then
-            echo "--- Fichiers concernés : extraits autour des erreurs ---"
-            for FILE in $(grep -oE 'Assets/[^ (]+\.cs' logs/unity_build.log | sort -u | head -n 5); do
-              echo "##### $FILE"
-              LINES=$(grep -oE "$FILE\\(([0-9]+)," logs/unity_build.log | grep -oE '\([0-9]+' | tr -d '(' | sort -un | head -n 5)
-              for L in $LINES; do
-                S=$((L-3)); [ "$S" -lt 1 ] && S=1
-                echo "  -- autour de la ligne $L --"
-                sed -n "${S},$((L+3))p" "src/ExportedProject/$FILE" | cat -A | sed 's/\$$//' | head -n 10
-              done
-            done
-          fi
+          echo "--- Résultat du build (lignes CIBUILD) ---"
+          grep -E 'CIBUILD' logs/unity_build.log 2>/dev/null | head -n 40 || echo "aucune ligne CIBUILD (la méthode de build n'a peut-être pas été exécutée)"
+
+          echo "--- Exceptions / post-process / xcode dans le log ---"
+          grep -iE 'exception|postprocess|post-process|xcode|pbxproj|error:' logs/unity_build.log 2>/dev/null | grep -v 'warning CS' | sort -u | head -n 40 || true
+
+          echo "--- Contenu de build/iOS ---"
+          ls -la src/ExportedProject/build/iOS 2>/dev/null | head -n 40 || echo "dossier build/iOS absent"
+          echo "--- Contenu de Unity-iPhone.xcodeproj ---"
+          ls -laR src/ExportedProject/build/iOS/Unity-iPhone.xcodeproj 2>/dev/null | head -n 30 || echo "xcodeproj absent"
 
           echo "--- fin du log Unity (sans warnings) ---"
-          grep -v 'warning CS' logs/unity_build.log 2>/dev/null | tail -n 15 || true
+          grep -v 'warning CS' logs/unity_build.log 2>/dev/null | tail -n 25 || true
 
-          [ -d src/ExportedProject/build/iOS ] || { echo "::error::Pas de projet Xcode généré (licence ou erreurs de compilation)"; exit 1; }
+          if [ "$UNITY_EXIT" != "0" ]; then
+            echo "::error::Unity a terminé avec le code $UNITY_EXIT (build échoué)"
+            exit 1
+          fi
+          if [ ! -f src/ExportedProject/build/iOS/Unity-iPhone.xcodeproj/project.pbxproj ]; then
+            echo "::error::project.pbxproj absent : Unity n'a pas généré le projet Xcode complet"
+            exit 1
+          fi
+          echo "OK : projet Xcode complet généré"
 
       - uses: actions/upload-artifact@v4
         if: always()
@@ -222,6 +248,8 @@ jobs:
           set -euo pipefail
           cd src/ExportedProject/build/iOS && zip -qr "$GITHUB_WORKSPACE/xcode_project.zip" .
           ls -lh "$GITHUB_WORKSPACE/xcode_project.zip"
+          echo "--- vérification du zip ---"
+          unzip -l "$GITHUB_WORKSPACE/xcode_project.zip" | grep -E 'project\.pbxproj' || { echo "::error::project.pbxproj absent du zip"; exit 1; }
 
       - uses: actions/upload-artifact@v4
         with:
@@ -247,14 +275,20 @@ jobs:
         with:
           name: xcode-project
 
-      - name: Décompresser
-        run: mkdir -p xc && unzip -q xcode_project.zip -d xc && find xc -maxdepth 3 -name '*.xcodeproj'
+      - name: Décompresser et vérifier
+        run: |
+          mkdir -p xc && unzip -q xcode_project.zip -d xc
+          echo "--- racine ---"; ls -la xc | head -n 30
+          echo "--- xcodeproj ---"; find xc -maxdepth 3 -name '*.xcodeproj'
+          echo "--- pbxproj ---"; find xc -name 'project.pbxproj' | head
+          find xc -name 'project.pbxproj' | grep -q . || { echo "::error::Aucun project.pbxproj dans le projet reçu"; exit 1; }
 
       - name: Archive non signé
         run: |
           set -o pipefail
-          PROJ=$(find xc -maxdepth 3 -name 'Unity-iPhone.xcodeproj' | head -n1)
-          [ -n "$PROJ" ] || { echo "::error::xcodeproj introuvable"; exit 1; }
+          PBX=$(find xc -name 'project.pbxproj' | head -n1)
+          PROJ=$(dirname "$PBX")
+          echo "Projet utilisé : $PROJ"
           mkdir -p out
           xcodebuild -project "$PROJ" -scheme Unity-iPhone -configuration Release \
             -sdk iphoneos -archivePath out/Barcelona.xcarchive \
@@ -310,9 +344,10 @@ jobs:
           CS_LINES=$(grep -oE '[^ ]+\([0-9]+,[0-9]+\): error CS[0-9]+: .*' logs/unity_job.log | sort -u | head -n 40 || true)
           if [ -n "$CS_LINES" ]; then N_CS=$(echo "$CS_LINES" | wc -l); else N_CS=0; fi
           LIC_LINES=$(grep -iE 'Activation processed|ASSIGN_SEAT|SameMachine|unauthorized|two.?factor|verification|login failed' logs/unity_job.log | sort -u | head -n 10 || true)
+          CIB_LINES=$(grep -E 'CIBUILD' logs/unity_job.log | sort -u | head -n 20 || true)
           DISK_LINES=$(grep -iE 'No space left on device' logs/unity_job.log | head -n 3 || true)
           DOCKER_LINES=$(grep -iE 'Image introuvable|manifest unknown|pull access denied' logs/unity_job.log | sort -u | head -n 5 || true)
-          BUILD_ERR=$(grep -iE 'Build failed|BuildFailedException|Aborting batchmode|Scripts have compiler errors|Pas de projet Xcode|ERREUR:' logs/unity_job.log | sort -u | head -n 10 || true)
+          BUILD_ERR=$(grep -iE 'Code de sortie Unity|project.pbxproj absent|Aborting batchmode|Scripts have compiler errors|ERREUR:' logs/unity_job.log | sort -u | head -n 10 || true)
 
           {
             echo "## Rapport du workflow"
@@ -329,6 +364,7 @@ jobs:
             if [ -n "$LIC_LINES" ]; then echo "- 🔑 **Licence** :"; echo '```'; echo "$LIC_LINES"; echo '```'; fi
             echo "- 🧩 Erreurs de compilation C# (\`error CS\`) : **$N_CS**"
             if [ -n "$CS_LINES" ]; then echo '```'; echo "$CS_LINES"; echo '```'; fi
+            if [ -n "$CIB_LINES" ]; then echo "- 🏗️ **Résultat du build Unity** :"; echo '```'; echo "$CIB_LINES"; echo '```'; fi
             if [ -n "$BUILD_ERR" ]; then echo "- Messages d'échec :"; echo '```'; echo "$BUILD_ERR"; echo '```'; fi
             if [ "$R_UNITY" = "success" ]; then echo ""; echo "🎉 Build Unity réussi : le lien Gofile du projet Xcode est dans le résumé du job \`unity-ios\`."; fi
             echo ""
