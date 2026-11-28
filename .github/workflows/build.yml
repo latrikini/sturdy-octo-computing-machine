@@ -97,6 +97,21 @@ jobs:
           mkdir -p src logs && unzip -q export.zip -d src
           cat src/ExportedProject/ProjectSettings/ProjectVersion.txt
 
+      - name: Corriger l'erreur CompressionLevel (CS0104)
+        run: |
+          set -euo pipefail
+          F="src/ExportedProject/Assets/Scripts/Assembly-CSharp/Kiloo/Common/Backend/Cloud/CloudServer2.cs"
+          if [ ! -f "$F" ]; then
+            echo "::error::Fichier introuvable : $F"
+            find src -name 'CloudServer2.cs'
+            exit 1
+          fi
+          # retirer un éventuel BOM puis ajouter l'alias en première ligne
+          sed -i '1s/^\xEF\xBB\xBF//' "$F"
+          sed -i '1i using CompressionLevel = Ionic.Zlib.CompressionLevel;' "$F"
+          echo "--- début du fichier corrigé ---"
+          head -n 5 "$F"
+
       - name: Ajouter le script de build
         run: |
           mkdir -p src/ExportedProject/Assets/Editor
@@ -246,9 +261,9 @@ jobs:
           fi
           touch logs/unity_job.log
 
-          N_CS=$(grep -cE 'error CS[0-9]+' logs/unity_job.log || true)
+          N_CS=$(grep -E 'error CS[0-9]+' logs/unity_job.log | sort -u | wc -l || true)
           CS_LINES=$(grep -oE '[^ ]+\([0-9]+,[0-9]+\): error CS[0-9]+: .*' logs/unity_job.log | sort -u | head -n 40 || true)
-          LIC_LINES=$(grep -iE 'license|activation|unauthorized|two.?factor|verification|login' logs/unity_job.log | grep -viE 'MIT|Apache|BSD' | sort -u | head -n 15 || true)
+          LIC_LINES=$(grep -iE 'Activation processed|ASSIGN_SEAT|unauthorized|two.?factor|verification|login failed' logs/unity_job.log | sort -u | head -n 10 || true)
           DISK_LINES=$(grep -iE 'No space left on device' logs/unity_job.log | head -n 3 || true)
           DOCKER_LINES=$(grep -iE 'Image introuvable|manifest unknown|pull access denied' logs/unity_job.log | sort -u | head -n 5 || true)
           BUILD_ERR=$(grep -iE 'Build failed|BuildFailedException|Aborting batchmode|Scripts have compiler errors|Pas de projet Xcode' logs/unity_job.log | sort -u | head -n 10 || true)
@@ -265,7 +280,7 @@ jobs:
             echo "### Diagnostic du build Unity"
             if [ -n "$DISK_LINES" ]; then echo "- 💾 **Disque plein** détecté."; fi
             if [ -n "$DOCKER_LINES" ]; then echo "- 🐳 Problème d'**image Docker** :"; echo '```'; echo "$DOCKER_LINES"; echo '```'; fi
-            if [ -n "$LIC_LINES" ]; then echo "- 🔑 Lignes liées à la **licence** :"; echo '```'; echo "$LIC_LINES"; echo '```'; fi
+            if [ -n "$LIC_LINES" ]; then echo "- 🔑 **Licence** :"; echo '```'; echo "$LIC_LINES"; echo '```'; fi
             echo "- 🧩 Erreurs de compilation C# (\`error CS\`) : **$N_CS**"
             if [ -n "$CS_LINES" ]; then echo '```'; echo "$CS_LINES"; echo '```'; fi
             if [ -n "$BUILD_ERR" ]; then echo "- Messages d'échec Unity :"; echo '```'; echo "$BUILD_ERR"; echo '```'; fi
