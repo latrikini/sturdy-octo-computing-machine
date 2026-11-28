@@ -141,6 +141,34 @@ jobs:
           echo "--- après suppression ---"
           find src -iname 'VisibilityCheckCS*' -print || true
 
+      - name: Correctif 4 - Drapeau DLL des assemblies (UnityLinker NullReference)
+        run: |
+          python3 - <<'PY'
+          import glob, os, struct
+          root = "src/ExportedProject"
+          files = sorted(glob.glob(root + "/Assets/**/*.dll", recursive=True))
+          print("DLL trouvées :", len(files))
+          for f in files:
+              rel = os.path.relpath(f, root)
+              try:
+                  d = bytearray(open(f, "rb").read())
+                  if d[:2] != b"MZ":
+                      print("non-PE      :", rel); continue
+                  pe = struct.unpack_from("<I", d, 0x3C)[0]
+                  if d[pe:pe+4] != b"PE\0\0":
+                      print("PE invalide :", rel); continue
+                  ch = struct.unpack_from("<H", d, pe + 22)[0]
+                  sub = struct.unpack_from("<H", d, pe + 24 + 68)[0]
+                  is_dll = bool(ch & 0x2000)
+                  print(("DLL   " if is_dll else "EXE ! ") + "chars=0x%04x subsystem=%d  %s" % (ch, sub, rel))
+                  if not is_dll:
+                      struct.pack_into("<H", d, pe + 22, ch | 0x2000)
+                      open(f, "wb").write(d)
+                      print("      -> drapeau DLL ajouté")
+              except Exception as e:
+                  print("erreur :", rel, e)
+          PY
+
       - name: Ajouter le script de build
         run: |
           mkdir -p src/ExportedProject/Assets/Editor
@@ -177,7 +205,7 @@ jobs:
                           foreach (var msg in step.messages)
                               if (msg.type == UnityEngine.LogType.Error || msg.type == UnityEngine.LogType.Exception)
                                   foreach (var l in (msg.content ?? "").Split('\n'))
-                                      UnityEngine.Debug.Log("CIBUILD-ERROR: [" + step.name + "] " + l.TrimEnd());
+                                      UnityEngine.Debug.Log("CIBUILD-ERROR: [" + step.name + "] " + (l.Length > 300 ? l.Substring(0, 300) + " ...[tronque]" : l.TrimEnd()));
                       EditorApplication.Exit(report.summary.result == BuildResult.Succeeded ? 0 : 1);
                   }
                   catch (Exception e)
@@ -222,10 +250,10 @@ jobs:
           grep -oE '[^ ]+\([0-9]+,[0-9]+\): error CS[0-9]+: .*' logs/unity_build.log 2>/dev/null | sort -u | head -n 40 || true
 
           echo "--- Résultat du build (lignes CIBUILD) ---"
-          grep -E 'CIBUILD' logs/unity_build.log 2>/dev/null | head -n 120 || echo "aucune ligne CIBUILD (la méthode de build n'a peut-être pas été exécutée)"
+          grep -E 'CIBUILD' logs/unity_build.log 2>/dev/null | cut -c1-400 | head -n 120 || echo "aucune ligne CIBUILD (la méthode de build n'a peut-être pas été exécutée)"
 
           echo "--- Détail ManagedStripped / UnityLinker ---"
-          grep -n -iE 'ManagedStripped|unitylinker|Mono\.Cecil|failed to resolve|AssemblyResolutionException|linker' logs/unity_build.log 2>/dev/null | grep -v 'warning CS' | head -n 60 || true
+          grep -n -iE 'ManagedStripped|unitylinker|Mono\.Cecil|failed to resolve|AssemblyResolutionException|linker' logs/unity_build.log 2>/dev/null | grep -v 'warning CS' | cut -c1-300 | head -n 60 || true
 
           echo "--- Exceptions / post-process / xcode dans le log ---"
           grep -iE 'exception|postprocess|post-process|xcode|pbxproj|error:' logs/unity_build.log 2>/dev/null | grep -v 'warning CS' | sort -u | head -n 40 || true
@@ -359,7 +387,7 @@ jobs:
           CS_LINES=$(grep -oE '[^ ]+\([0-9]+,[0-9]+\): error CS[0-9]+: .*' logs/unity_job.log | sort -u | head -n 40 || true)
           if [ -n "$CS_LINES" ]; then N_CS=$(echo "$CS_LINES" | wc -l); else N_CS=0; fi
           LIC_LINES=$(grep -iE 'Activation processed|ASSIGN_SEAT|SameMachine|unauthorized|two.?factor|verification|login failed' logs/unity_job.log | sort -u | head -n 10 || true)
-          CIB_LINES=$(grep -E 'CIBUILD' logs/unity_job.log | head -n 80 || true)
+          CIB_LINES=$(grep -E 'CIBUILD' logs/unity_job.log | cut -c1-400 | head -n 80 || true)
           DISK_LINES=$(grep -iE 'No space left on device' logs/unity_job.log | head -n 3 || true)
           DOCKER_LINES=$(grep -iE 'Image introuvable|manifest unknown|pull access denied' logs/unity_job.log | sort -u | head -n 5 || true)
           BUILD_ERR=$(grep -iE 'Code de sortie Unity|project.pbxproj absent|Aborting batchmode|Scripts have compiler errors|ERREUR:' logs/unity_job.log | sort -u | head -n 10 || true)
