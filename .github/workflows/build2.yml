@@ -1,4 +1,4 @@
-name: Barcelona 2 - AssetRipper to Unity iOS to Xcode IPA + IL2CPP Dump
+name: Barcelona - AssetRipper to Unity iOS to Xcode IPA + IL2CPP Dump
 
 on:
   workflow_dispatch:
@@ -351,24 +351,33 @@ jobs:
 
           echo "Il2CppDumper : résultats vérifiés"
 
-      - name: Télécharger Cpp2IL
+      # ----------------------------------------------------------
+      # CPP2IL : dernière pré-release (accepte les APK)
+      # /releases/latest renvoie la 2022.0.7, trop ancienne.
+      # ----------------------------------------------------------
+
+      - name: Télécharger Cpp2IL (dernière pré-release)
         shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
 
+          # /releases (et non /releases/latest) inclut les pré-releases,
+          # triées de la plus récente à la plus ancienne.
           API=$(curl -fsSL \
-            https://api.github.com/repos/SamboyCoding/Cpp2IL/releases/latest)
+            -H "Authorization: Bearer $GH_TOKEN" \
+            "https://api.github.com/repos/SamboyCoding/Cpp2IL/releases?per_page=10")
 
-          URL=$(echo "$API" | jq -r \
-            '[.assets[] | select(.name | test("linux";"i"))][0].browser_download_url // empty')
-
-          if [ -z "$URL" ]; then
-            URL=$(echo "$API" | jq -r \
-              '[.assets[] | select(.name | test("win|Windows";"i") | not)][0].browser_download_url // empty')
-          fi
+          URL=$(echo "$API" | jq -r '
+            [ .[] | .assets[]
+              | select(.name | test("linux";"i"))
+              | select(.name | test("\\.(pdb|json|txt|md5|sha256)$";"i") | not)
+            ][0].browser_download_url // empty')
 
           [ -n "$URL" ] || {
-            echo "::error::Archive Cpp2IL introuvable"
+            echo "::error::Archive Cpp2IL Linux introuvable"
+            echo "$API" | jq -r '.[].assets[].name' | head -n 40
             exit 1
           }
 
@@ -391,13 +400,23 @@ jobs:
           echo "=== Fichiers Cpp2IL ==="
           find tools/Cpp2IL -maxdepth 3 -type f
 
-      - name: Exécuter Cpp2IL - correction chemin APK
+      - name: Récupérer la version Unity (pour le mode de secours)
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          name: unity-export
+          path: unity-export
+
+      - name: Exécuter Cpp2IL
+        # Cpp2IL est redondant avec Il2CppDumper : un échec ici
+        # ne doit pas empêcher l'upload de dump.cs et des DummyDll.
+        continue-on-error: true
         shell: bash
         run: |
-          set -euo pipefail
+          set -uo pipefail
 
-          CPP2IL_BIN=$(find tools/Cpp2IL -type f \
-            \( -name Cpp2IL -o -name 'Cpp2IL*' \) |
+          CPP2IL_BIN=$(find tools/Cpp2IL -type f -name 'Cpp2IL*' \
+            ! -name '*.pdb' ! -name '*.json' ! -name '*.xml' |
             head -n1)
 
           [ -n "$CPP2IL_BIN" ] || {
@@ -405,32 +424,76 @@ jobs:
             exit 1
           }
 
-          mkdir -p dump/cpp2il_out
+          CPP2IL_BIN="$PWD/$CPP2IL_BIN"
+          chmod +x "$CPP2IL_BIN"
+
+          OUT="$PWD/dump/cpp2il_out"
+          mkdir -p "$OUT"
+
+          run_cpp2il() {
+            "$CPP2IL_BIN" "$@" 2>&1 | tee -a logs/cpp2il.log
+            return "${PIPESTATUS[0]}"
+          }
+
+          has_output() {
+            [ -n "$(find "$OUT" -type f -print -quit)" ]
+          }
+
+          echo "=== Version / options Cpp2IL ==="
+          "$CPP2IL_BIN" --version 2>&1 | head -n 5 || true
+          "$CPP2IL_BIN" --help 2>&1 | head -n 60 || true
 
           echo "=== Vérification APK ==="
           unzip -l game.apk | grep -E \
             'libil2cpp\.so|global-metadata\.dat|globalgamemanagers|data\.unity3d' \
             | head -n 40 || true
 
-          echo "=== Exécution Cpp2IL ==="
+          # ---------- Tentative 1 : APK directement ----------
+          echo "=== Cpp2IL : tentative 1 (APK direct) ==="
 
-          if [[ "$CPP2IL_BIN" == *.dll ]]; then
-            dotnet "$CPP2IL_BIN" \
-              --game-path "$PWD/game.apk" \
-              --output-to "$PWD/dump/cpp2il_out" \
-              2>&1 | tee logs/cpp2il.log
-          else
-            "$CPP2IL_BIN" \
-              --game-path "$PWD/game.apk" \
-              --output-to "$PWD/dump/cpp2il_out" \
-              2>&1 | tee logs/cpp2il.log
+          run_cpp2il \
+            --game-path "$PWD/game.apk" \
+            --output-as dummydll \
+            --output-to "$OUT"
+          RC=$?
+
+          # ---------- Tentative 2 : fichiers extraits ----------
+          if [ "$RC" -ne 0 ] || ! has_output; then
+            echo "::warning::Tentative 1 échouée (code $RC), essai avec fichiers forcés"
+
+            UNITY_VER=""
+            if [ -f unity-export/export.zip ]; then
+              UNITY_VER=$(unzip -p unity-export/export.zip \
+                'ExportedProject/ProjectSettings/ProjectVersion.txt' 2>/dev/null |
+                grep -oP 'm_EditorVersion: \K[0-9]+\.[0-9]+\.[0-9]+' |
+                head -n1 || true)
+            fi
+
+            echo "Version Unity détectée : ${UNITY_VER:-inconnue}"
+
+            mkdir -p fakegame
+
+            ARGS=(
+              --game-path "$PWD/fakegame"
+              --force-binary-path "$PWD/dump/libil2cpp.so"
+              --force-metadata-path "$PWD/dump/global-metadata.dat"
+              --output-as dummydll
+              --output-to "$OUT"
+            )
+
+            if [ -n "$UNITY_VER" ]; then
+              ARGS+=(--force-unity-version "$UNITY_VER")
+            fi
+
+            run_cpp2il "${ARGS[@]}"
+            RC=$?
           fi
 
           echo "=== Résultats Cpp2IL ==="
-          find dump/cpp2il_out -type f | head -n 100
+          find "$OUT" -type f | head -n 100
 
-          if [ -z "$(find dump/cpp2il_out -type f -print -quit)" ]; then
-            echo "::error::Cpp2IL n'a généré aucun fichier"
+          if ! has_output; then
+            echo "::error::Cpp2IL n'a généré aucun fichier (code $RC)"
             exit 1
           fi
 
