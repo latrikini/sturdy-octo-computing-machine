@@ -1,12 +1,17 @@
-name: Granny Legacy - APK to Unity iOS to IPA (GoFile)
+name: Subway Surfers 2014 - APK to Unity iOS to IPA (GoFile)
 
 on:
   workflow_dispatch:
     inputs:
       apk_url:
-        description: "Lien MediaFire ou lien direct de l'APK"
+        description: "Lien MediaFire / archive.org (APK ou ZIP contenant l'APK)"
         required: true
-        default: "https://www.mediafire.com/file/mgzy77o8v5b0fs1/Granny-Legacy-AloneModder-v1.2.4.apk/file"
+        default: "https://archive.org/download/sybo-subway-surf-android/074%20Subway%20Surfers%202014%201.92.0%20%281071%29.zip"
+        type: string
+      unity_version:
+        description: "Version Unity à utiliser si le projet exporté n'en indique pas (Unity 4 : pas de ProjectVersion.txt)"
+        required: false
+        default: "2019.4.40f1"
         type: string
       debug_overlay:
         description: "Activer l'overlay de diagnostic dans le jeu"
@@ -18,7 +23,7 @@ permissions:
   actions: read
 
 env:
-  IPA_NAME: "Granny Legacy Apk by latrik"
+  IPA_NAME: "Subway Surfers 2014 by latrik"
 
 jobs:
 
@@ -56,15 +61,44 @@ jobs:
             exit 1
           }
 
-          curl -fL --retry 3 -A "Mozilla/5.0" -o game.apk "$DIRECT"
+          curl -fL --retry 3 -A "Mozilla/5.0" -o download.bin "$DIRECT"
 
-          unzip -tq game.apk >/dev/null || {
-            echo "::error::Le fichier téléchargé n'est pas un APK valide (page HTML ?)"
-            head -c 300 game.apk
+          unzip -tq download.bin >/dev/null || {
+            echo "::error::Le fichier téléchargé n'est pas un APK/ZIP valide (page HTML ?)"
+            head -c 300 download.bin
             exit 1
           }
 
+          # APK direct : il contient AndroidManifest.xml
+          if unzip -l download.bin | grep -q 'AndroidManifest\.xml'; then
+            mv download.bin game.apk
+          else
+            echo "=== Contenu de l'archive ==="
+            unzip -l download.bin | head -n 40
+
+            mkdir -p unpacked
+            unzip -o -q download.bin -d unpacked
+
+            echo "=== APK trouvés ==="
+            find unpacked -type f -iname '*.apk' -printf '%s %p\n'
+
+            APK=$(find unpacked -type f -iname '*.apk' -printf '%s %p\n' |
+              sort -rn | head -n1 | cut -d' ' -f2-)
+
+            [ -n "$APK" ] || {
+              echo "::error::Aucun APK dans l'archive"
+              exit 1
+            }
+
+            cp "$APK" game.apk
+          fi
+
+          unzip -tq game.apk >/dev/null
           ls -lh game.apk
+
+          echo "=== Architectures natives ==="
+          unzip -l game.apk | grep -E 'lib/[^/]+/' | awk '{print $4}' |
+            cut -d/ -f2 | sort -u || true
 
       - name: Détecter le backend (Mono / IL2CPP)
         id: detect
@@ -401,6 +435,7 @@ jobs:
     env:
       UNITY_EMAIL: ${{ secrets.UNITY_EMAIL }}
       UNITY_PASSWORD: ${{ secrets.UNITY_PASSWORD }}
+      UNITY_VERSION: ${{ inputs.unity_version }}
 
     steps:
       - name: Libérer de l'espace disque
@@ -428,14 +463,16 @@ jobs:
           unzip -q export.zip -d src
 
           PROJECT=src/ExportedProject
+          PV="$PROJECT/ProjectSettings/ProjectVersion.txt"
 
-          [ -f "$PROJECT/ProjectSettings/ProjectVersion.txt" ] || {
-            echo "::error::ProjectVersion.txt absent"
-            find src -maxdepth 4 -type f | head -n 100
-            exit 1
-          }
+          mkdir -p "$PROJECT/ProjectSettings"
 
-          cat "$PROJECT/ProjectSettings/ProjectVersion.txt"
+          if [ ! -f "$PV" ]; then
+            echo "::warning::Pas de ProjectVersion.txt (jeu Unity 4 ?). Version utilisée : $UNITY_VERSION"
+            printf 'm_EditorVersion: %s\n' "$UNITY_VERSION" > "$PV"
+          fi
+
+          cat "$PV"
 
       - name: Retirer l'éventuel BOM des scripts C#
         run: |
@@ -490,7 +527,7 @@ jobs:
 
                       SIO.File.WriteAllText(
                           path,
-                          "=== Granny Legacy diagnostic log ===\n");
+                          "=== Subway Surfers diagnostic log ===\n");
                   }
                   catch
                   {
@@ -958,7 +995,7 @@ jobs:
           }
 
           {
-            echo "# Granny Legacy - Rapport final"
+            echo "# Subway Surfers 2014 - Rapport final"
             echo ""
             echo "Backend détecté : **${R_BACKEND:-inconnu}**"
             echo ""
