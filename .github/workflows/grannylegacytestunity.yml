@@ -665,7 +665,7 @@ jobs:
                       and re.search(r'^\s*using\s+UnityEngine\s*;', s, re.M)
                       and not re.search(r'using\s+Debug\s*=', s)):
                   with open(p, "w", encoding="utf-8") as f:
-                      f.write("using Debug = UnityEngine.Debug;\n" + s)
+                      f.write(re.sub(r"^([ \t]*)using\s+System\.Diagnostics\s*;", r"\1using Debug = UnityEngine.Debug;\n\g<0>", s, count=1, flags=re.M))
                   n += 1
           print("Fichiers corrigés (Debug) :", n)
           PY
