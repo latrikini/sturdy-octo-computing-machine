@@ -526,7 +526,7 @@ jobs:
             xargs -0 -r sed -i '1s/^\xEF\xBB\xBF//'
 
       # ----------------------------------------------------------
-      # CORRECTIFS DE COMPILATION (erreurs CS0104 / CS0110 / CS0227 / CS0079 / CS0571)
+      # CORRECTIFS DE COMPILATION (erreurs CS0104 / CS0110 / CS0227 / CS0079 / CS0571 / CS0029 / CS0619)
       # ----------------------------------------------------------
 
       - name: Correctif CompressionLevel (CS0104)
@@ -728,20 +728,113 @@ jobs:
                   print(f"{i:4}: {l}")
           PY
 
-      - name: Correctif accesseurs get_ explicites (CS0571)
+      - name: Correctif accesseurs et delegates (CS0571)
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          python3 - <<'PY'
+          import glob, re
+
+          root = "src/ExportedProject/Assets"
+
+          # new Func<string>(null, (IntPtr)(void*)(ulong)(UIntPtr/*delegate*<string>*/)(&Type.get_Prop))
+          pat = re.compile(
+              r'new\s+([\w.]+(?:<[^>()]*>)?)\(\s*null\s*,\s*\(IntPtr\)\s*\(void\s*\*\)\s*\(ulong\)\s*'
+              r'\(UIntPtr\s*/\*delegate\*<[^*]*>\*/\)\s*\(&\s*([\w.]+)\)\s*\)')
+
+          def rep(m):
+              typ, target = m.group(1), m.group(2)
+              name = target.split(".")[-1]
+              if name.startswith("get_"):
+                  owner = target.rsplit(".", 1)[0] if "." in target else "this"
+                  return f"new {typ}(() => {owner}.{name[4:]})"
+              return f"new {typ}({target})"
+
+          n = 0
+          for p in glob.glob(root + "/**/*.cs", recursive=True):
+              try:
+                  s = open(p, encoding="utf-8-sig", errors="ignore").read()
+              except Exception:
+                  continue
+              s2 = pat.sub(rep, s)
+              s2 = re.sub(
+                  r'\.get_(syboAnalyticsUserId|deviceModel|deviceName|operatingSystem|processorType|graphicsDeviceName)\(\)',
+                  r'.\1', s2)
+              if s2 != s:
+                  with open(p, "w", encoding="utf-8") as f:
+                      f.write(s2)
+                  n += 1
+                  print("Corrigé :", p)
+          print("Fichiers corrigés :", n)
+          PY
+
+          F=$(find src/ExportedProject/Assets -name SecretPopup.cs | head -n1)
+          if [ -n "$F" ]; then
+            grep -n 'get_\|IntPtr' "$F" || echo "SecretPopup.cs : plus de get_ ni IntPtr"
+          fi
+
+      - name: Correctif Stream.CopyTo retournant un int (CS0029)
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          python3 - <<'PY'
+          import glob, re
+
+          root = "src/ExportedProject/Assets"
+
+          helper = """using System.IO;
+
+          public static class CIStreamHelper
+          {
+              public static int CopyToCount(Stream source, Stream destination)
+              {
+                  byte[] buffer = new byte[81920];
+                  int total = 0;
+                  int read;
+                  while ((read = source.Read(buffer, 0, buffer.Length)) > 0)
+                  {
+                      destination.Write(buffer, 0, read);
+                      total += read;
+                  }
+                  return total;
+              }
+          }
+          """
+          # Les espaces de tête dus à l'indentation YAML sont sans importance en C#
+          with open(root + "/CIStreamHelper.cs", "w", encoding="utf-8") as f:
+              f.write(helper)
+
+          pat = re.compile(r'(\breturn\s+|=\s*)([\w.]+)\.CopyTo\(([\w.]+)\)\s*;')
+
+          n = 0
+          for p in glob.glob(root + "/**/*.cs", recursive=True):
+              if p.endswith("CIStreamHelper.cs"):
+                  continue
+              try:
+                  s = open(p, encoding="utf-8-sig", errors="ignore").read()
+              except Exception:
+                  continue
+              s2 = pat.sub(r'\1CIStreamHelper.CopyToCount(\2, \3);', s)
+              if s2 != s:
+                  with open(p, "w", encoding="utf-8") as f:
+                      f.write(s2)
+                  n += 1
+                  print("Corrigé :", p)
+          print("Fichiers corrigés (CopyTo) :", n)
+          PY
+
+      - name: Correctif Application.CaptureScreenshot (CS0619)
         shell: bash
         run: |
           set -euo pipefail
 
           find src/ExportedProject/Assets -name '*.cs' -print0 |
             xargs -0 -r sed -i -E \
-              's/\.get_(syboAnalyticsUserId|deviceModel|deviceName|operatingSystem|processorType|graphicsDeviceName)\(\)/.\1/g'
+              's/\bApplication\.CaptureScreenshot\(/ScreenCapture.CaptureScreenshot(/g'
 
-          F=$(find src/ExportedProject/Assets -name SecretPopup.cs | head -n1)
-          if [ -n "$F" ]; then
-            sed -i -E 's/\.get_([A-Za-z_][A-Za-z0-9_]*)\(\)/.\1/g' "$F"
-            grep -n 'get_' "$F" || echo "Plus aucun get_ dans SecretPopup.cs"
-          fi
+          grep -rn 'CaptureScreenshot' src/ExportedProject/Assets --include=*.cs || true
 
       # ----------------------------------------------------------
       # OVERLAY DE DIAGNOSTIC (affiche les erreurs dans le jeu)
