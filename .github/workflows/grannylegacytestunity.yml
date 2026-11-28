@@ -526,7 +526,7 @@ jobs:
             xargs -0 -r sed -i '1s/^\xEF\xBB\xBF//'
 
       # ----------------------------------------------------------
-      # CORRECTIFS DE COMPILATION (erreurs CS0104 / CS0110 / CS0227 / CS0079 / CS0571 / CS0029 / CS0619)
+      # CORRECTIFS DE COMPILATION (erreurs CS0104 / CS0110 / CS0227 / CS0079 / CS0571 / CS0029 / CS0619 / CS1061)
       # ----------------------------------------------------------
 
       - name: Correctif CompressionLevel (CS0104)
@@ -835,6 +835,39 @@ jobs:
               's/\bApplication\.CaptureScreenshot\(/ScreenCapture.CaptureScreenshot(/g'
 
           grep -rn 'CaptureScreenshot' src/ExportedProject/Assets --include=*.cs || true
+
+      - name: Correctif UnityWebRequest.isError (CS1061)
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          python3 - <<'PY'
+          import glob, re
+
+          root = "src/ExportedProject/Assets"
+          pat = re.compile(r'\b([A-Za-z_][\w]*(?:\.[A-Za-z_][\w]*)*)\.isError\b')
+
+          def rep(m):
+              v = m.group(1)
+              return ("(" + v + ".result == UnityWebRequest.Result.ConnectionError || "
+                      + v + ".result == UnityWebRequest.Result.ProtocolError)")
+
+          n = 0
+          for p in glob.glob(root + "/**/*.cs", recursive=True):
+              try:
+                  s = open(p, encoding="utf-8-sig", errors="ignore").read()
+              except Exception:
+                  continue
+              if "UnityWebRequest" not in s or ".isError" not in s:
+                  continue
+              s2 = pat.sub(rep, s)
+              if s2 != s:
+                  with open(p, "w", encoding="utf-8") as f:
+                      f.write(s2)
+                  n += 1
+                  print("Corrigé :", p)
+          print("Fichiers corrigés (isError) :", n)
+          PY
 
       # ----------------------------------------------------------
       # OVERLAY DE DIAGNOSTIC (affiche les erreurs dans le jeu)
