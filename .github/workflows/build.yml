@@ -77,16 +77,14 @@ jobs:
   unity-ios:
     needs: rip
     runs-on: ubuntu-latest
-    timeout-minutes: 120
+    timeout-minutes: 150
+    env:
+      UNITY_EMAIL: ${{ secrets.UNITY_EMAIL }}
+      UNITY_PASSWORD: ${{ secrets.UNITY_PASSWORD }}
     steps:
-      # Le checkout doit être le tout premier step (sinon il efface les fichiers téléchargés)
-      - uses: actions/checkout@v4
-
       - name: Libérer de l'espace disque
         run: |
-          df -h /
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/share/boost
-          sudo docker image prune --all --force || true
           df -h /
 
       - uses: actions/download-artifact@v4
@@ -96,36 +94,72 @@ jobs:
       - name: Décompresser le projet
         run: |
           set -euo pipefail
-          mkdir -p src && unzip -q export.zip -d src
+          mkdir -p src logs && unzip -q export.zip -d src
           cat src/ExportedProject/ProjectSettings/ProjectVersion.txt
-          echo "--- Scènes du build ---"
-          grep -A20 'm_Scenes' src/ExportedProject/ProjectSettings/EditorBuildSettings.asset || true
 
-      - uses: actions/cache@v4
-        with:
-          path: src/ExportedProject/Library
-          key: Library-iOS-${{ github.run_id }}
-          restore-keys: Library-iOS-
+      - name: Ajouter le script de build
+        run: |
+          mkdir -p src/ExportedProject/Assets/Editor
+          cat > src/ExportedProject/Assets/Editor/CIBuild.cs <<'EOF'
+          using System.IO;
+          using System.Linq;
+          using UnityEditor;
+          using UnityEditor.Build.Reporting;
 
-      - name: Build Unity → projet Xcode
-        id: unity
-        uses: game-ci/unity-builder@v4
-        env:
-          UNITY_EMAIL: ${{ secrets.UNITY_EMAIL }}
-          UNITY_PASSWORD: ${{ secrets.UNITY_PASSWORD }}
+          public static class CIBuild
+          {
+              public static void Build()
+              {
+                  var scenes = EditorBuildSettings.scenes.Where(s => s.enabled).Select(s => s.path).ToArray();
+                  var outDir = Path.GetFullPath(Path.Combine(UnityEngine.Application.dataPath, "..", "build", "iOS"));
+                  Directory.CreateDirectory(outDir);
+                  var report = BuildPipeline.BuildPlayer(scenes, outDir, BuildTarget.iOS, BuildOptions.None);
+                  if (report.summary.result != BuildResult.Succeeded) EditorApplication.Exit(1);
+              }
+          }
+          EOF
+
+      - name: Build Unity dans Docker (activation par compte)
+        run: |
+          set +e
+          VER=$(grep -oP 'm_EditorVersion: \K\S+' src/ExportedProject/ProjectSettings/ProjectVersion.txt)
+          IMAGE="unityci/editor:ubuntu-${VER}-ios-3"
+          echo "Image : $IMAGE"
+          docker pull "$IMAGE" || { echo "::error::Image introuvable : $IMAGE (voir hub.docker.com/r/unityci/editor/tags)"; exit 1; }
+
+          docker run --rm -e UNITY_EMAIL -e UNITY_PASSWORD \
+            -v "$PWD/src/ExportedProject:/project" -v "$PWD/logs:/logs" "$IMAGE" bash -c '
+              LC=$(find /opt/unity -name Unity.Licensing.Client -type f | head -n1)
+              echo "Licensing client : $LC"
+              if [ -n "$LC" ]; then
+                chmod +x "$LC"
+                "$LC" --activate-all --username "$UNITY_EMAIL" --password "$UNITY_PASSWORD" --include-personal 2>&1 | tee /logs/license.log
+              fi
+              unity-editor -batchmode -nographics -quit \
+                -username "$UNITY_EMAIL" -password "$UNITY_PASSWORD" \
+                -projectPath /project -buildTarget iOS \
+                -executeMethod CIBuild.Build -logFile /logs/unity_build.log
+              echo "UNITY_EXIT=$?"
+            '
+          sudo chown -R "$USER" src logs
+
+          echo "--- licence ---";  tail -n 30 logs/license.log 2>/dev/null || true
+          echo "--- erreurs CS ---"; grep -E 'error CS[0-9]+' logs/unity_build.log 2>/dev/null | sort -u | head -n 40 || true
+          echo "--- fin du log Unity ---"; tail -n 40 logs/unity_build.log 2>/dev/null || true
+
+          [ -d src/ExportedProject/build/iOS ] || { echo "::error::Pas de projet Xcode généré (licence ou erreurs de compilation)"; exit 1; }
+
+      - uses: actions/upload-artifact@v4
+        if: always()
         with:
-          projectPath: src/ExportedProject
-          targetPlatform: iOS
-          unityVersion: auto
-          buildName: Barcelona
-          allowDirtyBuild: true
-          versioning: None
+          name: unity-build-logs
+          path: logs/
+          if-no-files-found: warn
 
       - name: Zip du projet Xcode
         run: |
           set -euo pipefail
-          ls -la build/iOS/
-          cd build/iOS && zip -qr "$GITHUB_WORKSPACE/xcode_project.zip" .
+          cd src/ExportedProject/build/iOS && zip -qr "$GITHUB_WORKSPACE/xcode_project.zip" .
           ls -lh "$GITHUB_WORKSPACE/xcode_project.zip"
 
       - uses: actions/upload-artifact@v4
@@ -214,10 +248,10 @@ jobs:
 
           N_CS=$(grep -cE 'error CS[0-9]+' logs/unity_job.log || true)
           CS_LINES=$(grep -oE '[^ ]+\([0-9]+,[0-9]+\): error CS[0-9]+: .*' logs/unity_job.log | sort -u | head -n 40 || true)
-          LIC_LINES=$(grep -iE 'license|activation|serial|unauthorized|two.?factor' logs/unity_job.log | grep -viE 'MIT|Apache|BSD' | sort -u | head -n 15 || true)
+          LIC_LINES=$(grep -iE 'license|activation|unauthorized|two.?factor|verification|login' logs/unity_job.log | grep -viE 'MIT|Apache|BSD' | sort -u | head -n 15 || true)
           DISK_LINES=$(grep -iE 'No space left on device' logs/unity_job.log | head -n 3 || true)
-          GIT_LINES=$(grep -iE 'fatal:|git rev-parse|exit code 128' logs/unity_job.log | sort -u | head -n 5 || true)
-          BUILD_ERR=$(grep -iE 'Build failed|BuildFailedException|Aborting batchmode|Scripts have compiler errors' logs/unity_job.log | sort -u | head -n 10 || true)
+          DOCKER_LINES=$(grep -iE 'Image introuvable|manifest unknown|pull access denied' logs/unity_job.log | sort -u | head -n 5 || true)
+          BUILD_ERR=$(grep -iE 'Build failed|BuildFailedException|Aborting batchmode|Scripts have compiler errors|Pas de projet Xcode' logs/unity_job.log | sort -u | head -n 10 || true)
 
           {
             echo "## Rapport du workflow"
@@ -230,14 +264,14 @@ jobs:
             echo ""
             echo "### Diagnostic du build Unity"
             if [ -n "$DISK_LINES" ]; then echo "- 💾 **Disque plein** détecté."; fi
-            if [ -n "$GIT_LINES" ]; then echo "- 🌿 Erreur **git** :"; echo '```'; echo "$GIT_LINES"; echo '```'; fi
+            if [ -n "$DOCKER_LINES" ]; then echo "- 🐳 Problème d'**image Docker** :"; echo '```'; echo "$DOCKER_LINES"; echo '```'; fi
             if [ -n "$LIC_LINES" ]; then echo "- 🔑 Lignes liées à la **licence** :"; echo '```'; echo "$LIC_LINES"; echo '```'; fi
             echo "- 🧩 Erreurs de compilation C# (\`error CS\`) : **$N_CS**"
             if [ -n "$CS_LINES" ]; then echo '```'; echo "$CS_LINES"; echo '```'; fi
             if [ -n "$BUILD_ERR" ]; then echo "- Messages d'échec Unity :"; echo '```'; echo "$BUILD_ERR"; echo '```'; fi
             if [ "$R_UNITY" = "success" ]; then echo ""; echo "🎉 Build Unity réussi : le lien Gofile du projet Xcode est dans le résumé du job \`unity-ios\`."; fi
             echo ""
-            echo "_Log complet dans l'artifact \`unity-log\` en bas de la page._"
+            echo "_Logs complets dans les artifacts \`unity-log\` et \`unity-build-logs\`._"
           } >> "$GITHUB_STEP_SUMMARY"
 
       - uses: actions/upload-artifact@v4
