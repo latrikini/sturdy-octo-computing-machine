@@ -1,4 +1,4 @@
-name: Barcelona 2 - AssetRipper → Unity iOS → Xcode → IPA + Il2CppDump
+name: Barcelona - AssetRipper → Unity iOS → Xcode → IPA + Il2CppDump
 
 on:
   workflow_dispatch:
@@ -93,16 +93,37 @@ jobs:
           # Il2CppDumper
           DUMPER_URL=$(curl -s https://api.github.com/repos/Perfare/Il2CppDumper/releases/latest \
             | jq -r '.assets[] | select(.name | test("Il2CppDumper-net6"; "i")) | .browser_download_url' | head -n1)
+          echo "Il2CppDumper URL : $DUMPER_URL"
           curl -sL -o dumper.zip "$DUMPER_URL"
           unzip -q dumper.zip -d tools/Il2CppDumper
 
-          # Cpp2IL
+          # Cpp2IL robuste
           CPP2IL_URL=$(curl -s https://api.github.com/repos/SamboyCoding/Cpp2IL/releases/latest \
-            | jq -r '.assets[] | select(.name | test("Cpp2IL-.*-Linux"; "i")) | .browser_download_url' | head -n1)
-          curl -sL -o cpp2il.zip "$CPP2IL_URL"
-          unzip -q cpp2il.zip -d tools/Cpp2IL
-          chmod +x tools/Cpp2IL/Cpp2IL || true
-          find tools/Cpp2IL -type f -name 'Cpp2IL*' -exec chmod +x {} \;
+            | jq -r '.assets[] | select(.name | test("linux|Linux"; "i")) | .browser_download_url' | head -n1)
+
+          if [ -z "$CPP2IL_URL" ]; then
+            CPP2IL_URL=$(curl -s https://api.github.com/repos/SamboyCoding/Cpp2IL/releases/latest \
+              | jq -r '.assets[] | select(.name | test("win|Windows"; "i") | not) | .browser_download_url' | head -n1)
+          fi
+
+          echo "Cpp2IL URL : $CPP2IL_URL"
+          curl -sL -o cpp2il_raw "$CPP2IL_URL"
+          file cpp2il_raw
+          mkdir -p tools/Cpp2IL
+
+          if file cpp2il_raw | grep -qi 'zip'; then
+            mv cpp2il_raw cpp2il.zip
+            unzip -q cpp2il.zip -d tools/Cpp2IL
+          elif file cpp2il_raw | grep -qi 'gzip\|tar'; then
+            tar -xzf cpp2il_raw -C tools/Cpp2IL || tar -xf cpp2il_raw -C tools/Cpp2IL
+          else
+            mv cpp2il_raw tools/Cpp2IL/Cpp2IL
+            chmod +x tools/Cpp2IL/Cpp2IL
+          fi
+
+          find tools/Cpp2IL -type f -exec chmod +x {} \; || true
+          echo "=== Contenu tools/Cpp2IL ==="
+          find tools/Cpp2IL -type f | head -n 20
 
       - name: Extraire libil2cpp.so + global-metadata.dat
         run: |
@@ -131,7 +152,6 @@ jobs:
         run: |
           set -euo pipefail
           cd tools/Il2CppDumper
-          # Mode non-interactif
           printf "1\n" | dotnet Il2CppDumper.dll ../../dump/libil2cpp.so ../../dump/global-metadata.dat ../../dump/ 2>&1 | tee ../../logs/il2cppdumper.log
           cd ../..
           echo "=== Contenu du dump ==="
@@ -140,8 +160,12 @@ jobs:
       - name: Lancer Cpp2IL
         run: |
           set -euo pipefail
-          CPP2IL_BIN=$(find tools/Cpp2IL -type f -name 'Cpp2IL*' | head -n1)
+          CPP2IL_BIN=$(find tools/Cpp2IL -type f \( -name 'Cpp2IL' -o -name 'Cpp2IL*' \) | head -n1)
           echo "Cpp2IL binary : $CPP2IL_BIN"
+          if [ -z "$CPP2IL_BIN" ]; then
+            echo "::error::Binaire Cpp2IL introuvable"
+            exit 1
+          fi
           "$CPP2IL_BIN" \
             --game-path dump \
             --exe-name libil2cpp.so \
@@ -217,31 +241,29 @@ jobs:
 
           m = re.search(r'class\s+FileSystemEntry\b[^{]*\{', s)
           if not m:
-              print("ERREUR: classe FileSystemEntry introuvable dans le fichier")
+              print("ERREUR: classe FileSystemEntry introuvable")
               sys.exit(1)
 
           if re.search(r'FileSystemEntry\s*\(\s*\)', s[m.end():]):
-              print("Constructeur sans argument déjà présent -> rien à faire")
+              print("Constructeur déjà présent")
           else:
               ctor = "\n\t\tprotected FileSystemEntry()\n\t\t{\n\t\t}\n"
               s = s[:m.end()] + ctor + s[m.end():]
-              print("Constructeur protégé sans argument ajouté à FileSystemEntry")
+              print("Constructeur ajouté")
 
           open(path, "w", encoding="utf-8").write(s)
           PY
 
           cp "$F" logs/SafeFileSystem.patched.cs
 
-      - name: Correctif 3 - Compute shader VisibilityCheckCS (non importable)
+      - name: Correctif 3 - Compute shader VisibilityCheckCS
         run: |
           set -euo pipefail
-          echo "--- fichiers trouvés ---"
           find src -iname 'VisibilityCheckCS*' -print
           find src -iname 'VisibilityCheckCS*' -delete
-          echo "--- après suppression ---"
           find src -iname 'VisibilityCheckCS*' -print || true
 
-      - name: Correctif 4 - Drapeau DLL des assemblies (UnityLinker NullReference)
+      - name: Correctif 4 - Drapeau DLL des assemblies
         run: |
           python3 - <<'PY'
           import glob, os, struct
@@ -252,24 +274,19 @@ jobs:
               rel = os.path.relpath(f, root)
               try:
                   d = bytearray(open(f, "rb").read())
-                  if d[:2] != b"MZ":
-                      print("non-PE      :", rel); continue
+                  if d[:2] != b"MZ": continue
                   pe = struct.unpack_from("<I", d, 0x3C)[0]
-                  if d[pe:pe+4] != b"PE\0\0":
-                      print("PE invalide :", rel); continue
+                  if d[pe:pe+4] != b"PE\0\0": continue
                   ch = struct.unpack_from("<H", d, pe + 22)[0]
-                  sub = struct.unpack_from("<H", d, pe + 24 + 68)[0]
-                  is_dll = bool(ch & 0x2000)
-                  print(("DLL   " if is_dll else "EXE ! ") + "chars=0x%04x subsystem=%d  %s" % (ch, sub, rel))
-                  if not is_dll:
+                  if not (ch & 0x2000):
                       struct.pack_into("<H", d, pe + 22, ch | 0x2000)
                       open(f, "wb").write(d)
-                      print("      -> drapeau DLL ajouté")
+                      print("DLL flag ajouté :", rel)
               except Exception as e:
                   print("erreur :", rel, e)
           PY
 
-      - name: Correctif 5 - Force LoadLevelCtrl (bypass loading infini)
+      - name: Correctif 5 - Force LoadLevelCtrl
         run: |
           set -euo pipefail
           F="src/ExportedProject/Assets/Scripts/Assembly-CSharp/LoadLevel/LoadLevelCtrl.cs"
@@ -304,20 +321,14 @@ jobs:
           		private IEnumerator ForceLoad()
           		{
           			yield return new WaitForSeconds(1.5f);
-
-          			if (_slider != null)
-          				_slider.value = 1f;
-
-          			if (_loadingLabel != null)
-          				_loadingLabel.text = "OK";
-
+          			if (_slider != null) _slider.value = 1f;
+          			if (_loadingLabel != null) _loadingLabel.text = "OK";
           			startupFinished = true;
 
           			AsyncOperation op = SceneManager.LoadSceneAsync("Merge");
           			while (op != null && !op.isDone)
           			{
-          				if (_slider != null)
-          					_slider.value = op.progress;
+          				if (_slider != null) _slider.value = op.progress;
           				yield return null;
           			}
           		}
@@ -325,20 +336,20 @@ jobs:
           		private void Update() { }
           		private void SetLabels() { }
           		private void SetColors() { }
-          		private void SetUserTip(string loadScreenTitle, object[] userTips) { }
+          		private void SetUserTip(string a, object[] b) { }
           		private void SetDefaultTip() { }
-          		private void PoolManager_onProgress(float balancingProgress) { }
+          		private void PoolManager_onProgress(float p) { }
           		private void LoadBar() { }
           		private float GetProgress() { return 1f; }
-          		private void SetCurrentProgress(float progress, float maxDeltaProgress = 1f) { }
+          		private void SetCurrentProgress(float p, float m = 1f) { }
           		private void MarkProgress() { }
           		private void UnloadAssets() { }
           	}
           }
           EOF
-          echo "LoadLevelCtrl forcé écrit"
+          echo "LoadLevelCtrl forcé"
 
-      - name: Correctif 6 - Force Factories init
+      - name: Correctif 6 - Force Factories
         run: |
           set -euo pipefail
           F="src/ExportedProject/Assets/Scripts/Assembly-CSharp/Factories.cs"
@@ -355,20 +366,12 @@ jobs:
           	private class AssetBundleMapping
           	{
           		[Serializable]
-          		public class StringArray
-          		{
-          			public string[] Strings;
-          		}
+          		public class StringArray { public string[] Strings; }
 
-          		[HideInInspector]
-          		public string CharacterTypeName;
-
+          		[HideInInspector] public string CharacterTypeName;
           		private Characters.CharacterId? _parsedId;
-
           		[EnumToString(typeof(Characters.CharacterId))]
-          		[SerializeField]
-          		private string _serializedCharacter;
-
+          		[SerializeField] private string _serializedCharacter;
           		public string[] DefaultAssetBundleNames;
           		public StringArray[] OutfitAssetBundleNames;
 
@@ -378,20 +381,11 @@ jobs:
           			set { }
           		}
 
-          		public string[] GetAllAssetBundleNames()
-          		{
-          			return new string[0];
-          		}
-
-          		public string[] GetAssetBundleNamesForOutfit(int outfit, bool includeIdles)
-          		{
-          			return new string[0];
-          		}
+          		public string[] GetAllAssetBundleNames() { return new string[0]; }
+          		public string[] GetAssetBundleNamesForOutfit(int outfit, bool includeIdles) { return new string[0]; }
           	}
 
-          	[SerializeField]
-          	private AssetBundleMapping[] _assetBundleMappings;
-
+          	[SerializeField] private AssetBundleMapping[] _assetBundleMappings;
           	public Action OnLateUpdate;
 
           	public AssetBundleFactory<CharacterCustomizationBundle> CharacterCustomizationBundle { get; private set; }
@@ -402,8 +396,7 @@ jobs:
 
           	protected override void SubclassInitialize()
           	{
-          		Debug.Log("[Factories] Force init (AssetRipper stub bypass)");
-
+          		Debug.Log("[Factories] Force init");
           		try
           		{
           			CharacterCustomizationBundle = new AssetBundleFactory<CharacterCustomizationBundle>();
@@ -414,65 +407,23 @@ jobs:
           		}
           		catch (Exception e)
           		{
-          			Debug.LogWarning("[Factories] Impossible de créer les factories : " + e.Message);
+          			Debug.LogWarning("[Factories] " + e.Message);
           		}
           	}
 
           	private void LateUpdate()
           	{
-          		if (OnLateUpdate != null)
-          			OnLateUpdate();
+          		if (OnLateUpdate != null) OnLateUpdate();
           	}
 
-          	public bool IsAssetBundleInUse(string assetBundleName)
-          	{
-          		return false;
-          	}
-
-          	public string[] GetReferencedAssetBundleNames(Characters.CharacterId characterId)
-          	{
-          		return new string[0];
-          	}
-
-          	public string[] GetReferencedAssetBundleNames(Characters.CharacterId characterId, int theme, bool includeIdles)
-          	{
-          		return new string[0];
-          	}
+          	public bool IsAssetBundleInUse(string name) { return false; }
+          	public string[] GetReferencedAssetBundleNames(Characters.CharacterId id) { return new string[0]; }
+          	public string[] GetReferencedAssetBundleNames(Characters.CharacterId id, int theme, bool includeIdles) { return new string[0]; }
           }
           EOF
-          echo "Factories forcé écrit"
+          echo "Factories forcé"
 
-      - name: Sources de chargement -> Gofile
-        run: |
-          set +e
-          mkdir -p logs
-          OUT=logs/sources_chargement.txt
-          : > "$OUT"
-          echo "--- Assets/ (racine) ---" >> "$OUT"
-          ls -la src/ExportedProject/Assets >> "$OUT" 2>&1
-          echo "" >> "$OUT"
-          echo "--- StreamingAssets ---" >> "$OUT"
-          find src -ipath '*StreamingAssets*' | head -n 80 >> "$OUT"
-          echo "" >> "$OUT"
-          echo "--- Scenes ---" >> "$OUT"
-          find src -name '*.unity' >> "$OUT"
-          echo "" >> "$OUT"
-          for N in LoadLevelCtrl HouseKeeper Factories; do
-            for F in $(find src -type f -name "$N.cs"); do
-              echo "================ $F ================" >> "$OUT"
-              cat "$F" >> "$OUT"
-              echo "" >> "$OUT"
-            done
-          done
-          ls -lh "$OUT"
-          RESP=$(curl -s -F "file=@$OUT" https://upload.gofile.io/uploadfile)
-          LINK=$(echo "$RESP" | jq -r '.data.downloadPage // empty')
-          if [ -n "$LINK" ]; then
-            echo "### 📄 Sources : $LINK" >> "$GITHUB_STEP_SUMMARY"
-            echo "Lien Gofile : $LINK"
-          fi
-
-      - name: Ajouter l'overlay de logs
+      - name: Overlay de logs (complet)
         if: ${{ github.event.inputs.debug_overlay == 'true' }}
         run: |
           mkdir -p src/ExportedProject/Assets
@@ -517,7 +468,10 @@ jobs:
                   UE.Application.logMessageReceived += OnLog;
               }
 
-              void OnDestroy() { UE.Application.logMessageReceived -= OnLog; }
+              void OnDestroy()
+              {
+                  UE.Application.logMessageReceived -= OnLog;
+              }
 
               void Update()
               {
@@ -558,32 +512,9 @@ jobs:
                           else sb.AppendLine("   " + name + "  " + new SIO.FileInfo(e).Length + " o");
                       }
                   }
-                  catch (System.Exception ex) { sb.AppendLine(label + " : erreur " + ex.Message); }
-              }
-
-              static void DumpFields(System.Text.StringBuilder sb, UE.MonoBehaviour mb)
-              {
-                  var t = mb.GetType();
-                  sb.AppendLine(">>> ETAT de " + t.FullName + " (objet " + mb.gameObject.name + ", enabled=" + mb.enabled + ")");
-                  var flags = System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.Static
-                            | System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic
-                            | System.Reflection.BindingFlags.DeclaredOnly;
-                  for (var c = t; c != null && c != typeof(UE.MonoBehaviour); c = c.BaseType)
+                  catch (System.Exception ex)
                   {
-                      foreach (var f in c.GetFields(flags))
-                      {
-                          string v;
-                          try
-                          {
-                              object o = f.GetValue(f.IsStatic ? null : (object)mb);
-                              if (o == null) v = "null";
-                              else if (o is UE.Object) v = "{UE:" + ((UE.Object)o).name + "}";
-                              else if (o is System.Collections.ICollection) v = o.GetType().Name + " count=" + ((System.Collections.ICollection)o).Count;
-                              else { v = o.ToString(); if (v.Length > 120) v = v.Substring(0, 120) + "..."; }
-                          }
-                          catch (System.Exception ex) { v = "<erreur " + ex.GetType().Name + ">"; }
-                          sb.AppendLine("   " + (f.IsStatic ? "static " : "") + f.FieldType.Name + " " + f.Name + " = " + v);
-                      }
+                      sb.AppendLine(label + " : erreur " + ex.Message);
                   }
               }
 
@@ -612,25 +543,13 @@ jobs:
                       sb.AppendLine("Scenes du build : " + UE.SceneManagement.SceneManager.sceneCountInBuildSettings);
                       for (int bi = 0; bi < UE.SceneManagement.SceneManager.sceneCountInBuildSettings; bi++)
                           sb.AppendLine("   [" + bi + "] " + UE.SceneManagement.SceneUtility.GetScenePathByBuildIndex(bi));
-                      foreach (var mb2 in UE.Object.FindObjectsOfType<UE.MonoBehaviour>())
-                      {
-                          if (mb2 == null) continue;
-                          string tn = mb2.GetType().Name;
-                          if (tn == "LoadLevelCtrl" || tn == "HouseKeeper" || tn == "Factories")
-                              DumpFields(sb, mb2);
-                      }
-                      var all = UE.Object.FindObjectsOfType<UE.MonoBehaviour>();
-                      sb.AppendLine("MonoBehaviours actifs : " + all.Length);
-                      int n = 0;
-                      foreach (var mb in all)
-                      {
-                          if (mb == null) continue;
-                          if (n++ >= 250) { sb.AppendLine("   ..."); break; }
-                          sb.AppendLine("   " + mb.GetType().FullName + " @ " + mb.gameObject.name + " (" + mb.gameObject.scene.name + ")");
-                      }
                   }
-                  catch (System.Exception ex) { sb.AppendLine("SNAPSHOT erreur : " + ex); }
-                  try { SIO.File.AppendAllText(path, sb.ToString()); } catch (System.Exception) { }
+                  catch (System.Exception ex)
+                  {
+                      sb.AppendLine("SNAPSHOT erreur : " + ex);
+                  }
+                  try { SIO.File.AppendAllText(path, sb.ToString()); }
+                  catch (System.Exception) { }
               }
 
               System.Collections.IEnumerator Upload()
@@ -644,7 +563,10 @@ jobs:
                       if (txt.Length > 600000) txt = txt.Substring(txt.Length - 600000);
                       data = System.Text.Encoding.UTF8.GetBytes(txt);
                   }
-                  catch (System.Exception e) { uploadStatus = "ECHEC lecture : " + e.Message; }
+                  catch (System.Exception e)
+                  {
+                      uploadStatus = "ECHEC lecture : " + e.Message;
+                  }
 
                   if (data != null)
                   {
@@ -655,7 +577,9 @@ jobs:
                           req.timeout = 60;
                           yield return req.SendWebRequest();
                           if (req.result != UE.Networking.UnityWebRequest.Result.Success)
+                          {
                               uploadStatus = "ECHEC envoi : " + req.error;
+                          }
                           else
                           {
                               string body = req.downloadHandler.text;
@@ -665,7 +589,10 @@ jobs:
                                   link = m.Groups[1].Value.Replace("\\/", "/");
                                   uploadStatus = "Log envoye.";
                               }
-                              else uploadStatus = "ECHEC reponse : " + body;
+                              else
+                              {
+                                  uploadStatus = "ECHEC reponse : " + body;
+                              }
                           }
                       }
                   }
@@ -737,7 +664,7 @@ jobs:
           }
           EOF
 
-      - name: Ajouter le script de build
+      - name: Script de build
         run: |
           mkdir -p src/ExportedProject/Assets/Editor
           cat > src/ExportedProject/Assets/Editor/CIBuild.cs <<'EOF'
@@ -766,14 +693,8 @@ jobs:
                           options = BuildOptions.None
                       };
                       PlayerSettings.SetManagedStrippingLevel(NamedBuildTarget.iOS, ManagedStrippingLevel.Disabled);
-                      UnityEngine.Debug.Log("CIBUILD: managed stripping = Disabled");
                       var report = BuildPipeline.BuildPlayer(options);
-                      UnityEngine.Debug.Log("CIBUILD: result = " + report.summary.result + " | errors = " + report.summary.totalErrors + " | warnings = " + report.summary.totalWarnings);
-                      foreach (var step in report.steps)
-                          foreach (var msg in step.messages)
-                              if (msg.type == UnityEngine.LogType.Error || msg.type == UnityEngine.LogType.Exception)
-                                  foreach (var l in (msg.content ?? "").Split('\n'))
-                                      UnityEngine.Debug.Log("CIBUILD-ERROR: [" + step.name + "] " + (l.Length > 300 ? l.Substring(0, 300) + " ...[tronque]" : l.TrimEnd()));
+                      UnityEngine.Debug.Log("CIBUILD: result = " + report.summary.result);
                       EditorApplication.Exit(report.summary.result == BuildResult.Succeeded ? 0 : 1);
                   }
                   catch (Exception e)
@@ -785,7 +706,7 @@ jobs:
           }
           EOF
 
-      - name: Build Unity dans Docker
+      - name: Build Unity
         run: |
           set +e
           VER=$(grep -oP 'm_EditorVersion: \K\S+' src/ExportedProject/ProjectSettings/ProjectVersion.txt)
@@ -808,18 +729,18 @@ jobs:
             '
           sudo chown -R "$USER" src logs
 
-          UNITY_EXIT=$(cat logs/unity_exit.txt 2>/dev/null || echo "inconnu")
+          UNITY_EXIT=$(cat logs/unity_exit.txt 2>/dev/null || echo "1")
           echo "=== Code de sortie Unity : $UNITY_EXIT ==="
 
           if [ "$UNITY_EXIT" != "0" ]; then
-            echo "::error::Unity a terminé avec le code $UNITY_EXIT"
+            echo "::error::Unity exit code $UNITY_EXIT"
             exit 1
           fi
           if [ ! -f src/ExportedProject/build/iOS/Unity-iPhone.xcodeproj/project.pbxproj ]; then
             echo "::error::project.pbxproj absent"
             exit 1
           fi
-          echo "OK : projet Xcode généré"
+          echo "OK projet Xcode généré"
 
       - uses: actions/upload-artifact@v4
         if: always()
@@ -828,7 +749,7 @@ jobs:
           path: logs/
           if-no-files-found: warn
 
-      - name: Zip du projet Xcode
+      - name: Zip Xcode
         run: |
           set -euo pipefail
           cd src/ExportedProject/build/iOS && zip -qr "$GITHUB_WORKSPACE/xcode_project.zip" .
@@ -839,7 +760,7 @@ jobs:
           name: xcode-project
           path: xcode_project.zip
 
-      - name: Upload Gofile (projet Xcode)
+      - name: Upload Gofile Xcode
         run: |
           RESP=$(curl -s -F "file=@xcode_project.zip" https://upload.gofile.io/uploadfile)
           LINK=$(echo "$RESP" | jq -r '.data.downloadPage // empty')
@@ -857,12 +778,12 @@ jobs:
         with:
           name: xcode-project
 
-      - name: Décompresser et vérifier
+      - name: Décompresser
         run: |
           mkdir -p xc && unzip -q xcode_project.zip -d xc
           find xc -name 'project.pbxproj' | grep -q . || { echo "::error::Aucun project.pbxproj"; exit 1; }
 
-      - name: Archive non signé
+      - name: Archive
         run: |
           set -o pipefail
           PBX=$(find xc -name 'project.pbxproj' | head -n1)
@@ -873,7 +794,7 @@ jobs:
             CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
             archive 2>&1 | tee out/xcodebuild.log | tail -n 60
 
-      - name: Créer l'IPA non signé
+      - name: IPA
         run: |
           set -euo pipefail
           APP=$(find out/Barcelona.xcarchive/Products/Applications -maxdepth 1 -name '*.app' | head -n1)
@@ -888,13 +809,13 @@ jobs:
           name: ipa-and-logs
           path: out/
 
-      - name: Upload Gofile (IPA)
+      - name: Upload Gofile IPA
         run: |
           set -euo pipefail
           RESP=$(curl -s -F "file=@out/Barcelona By Randu.ipa;filename=Barcelona By Randu.ipa" https://upload.gofile.io/uploadfile)
           LINK=$(echo "$RESP" | jq -r '.data.downloadPage // empty')
           [ -n "$LINK" ] || { echo "::error::Gofile échoué"; exit 1; }
-          echo "### 📱 Barcelona By Randu (IPA) : $LINK" >> "$GITHUB_STEP_SUMMARY"
+          echo "### 📱 IPA : $LINK" >> "$GITHUB_STEP_SUMMARY"
           echo "$LINK"
 
   # =========================================================
@@ -906,7 +827,6 @@ jobs:
       actions: read
       contents: read
     env:
-      GH_TOKEN: ${{ github.token }}
       R_RIP: ${{ needs.rip.result }}
       R_IL2CPP: ${{ needs.il2cpp-dump.result }}
       R_UNITY: ${{ needs.unity-ios.result }}
