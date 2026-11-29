@@ -1543,6 +1543,66 @@ jobs:
           for p, c in sorted(others.items())[:40]:
               print("  ", c, p)
           PY
+      - name: Correctif écran de chargement bloqué (LoadLevelCtrl, serveurs injoignables)
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          python3 - <<'PY'
+          import glob, re, sys
+
+          root = "src/ExportedProject/Assets"
+          files = glob.glob(root + "/**/LoadLevelCtrl.cs", recursive=True)
+          if not files:
+              print("::error::LoadLevelCtrl.cs introuvable")
+              sys.exit(1)
+
+          path = files[0]
+          s = open(path, encoding="utf-8-sig").read()
+
+          # 1) L'attente CloudSave / AppRefresh n'a aucune sortie : si le serveur
+          #    est injoignable, l'écran de chargement reste bloqué pour toujours.
+          pat = re.compile(
+              r'while\s*\(\s*!CloudSave\.initializedAtStartup\s*\|\|\s*AppRefreshHandler\.refreshInProgress\s*\)'
+              r'\s*\{\s*yield return null;\s*\}')
+
+          new_wait = (
+              'float ciWaitStart = Time.realtimeSinceStartup;\n'
+              '\t\t\tUnityEngine.Debug.Log("[CI] LoadLevelCtrl: attente CloudSave/AppRefresh");\n'
+              '\t\t\twhile (!CloudSave.initializedAtStartup || AppRefreshHandler.refreshInProgress)\n'
+              '\t\t\t{\n'
+              '\t\t\t\tif (Time.realtimeSinceStartup - ciWaitStart > 8f)\n'
+              '\t\t\t\t{\n'
+              '\t\t\t\t\tUnityEngine.Debug.LogWarning("[CI] LoadLevelCtrl: TIMEOUT 8s, on continue. initializedAtStartup=" + CloudSave.initializedAtStartup + " refreshInProgress=" + AppRefreshHandler.refreshInProgress);\n'
+              '\t\t\t\t\tbreak;\n'
+              '\t\t\t\t}\n'
+              '\t\t\t\tyield return null;\n'
+              '\t\t\t}'
+          )
+
+          s, n = pat.subn(lambda m: new_wait, s, count=1)
+          print("Boucle CloudSave/AppRefresh ->", "OK" if n else "NON TROUVE")
+          if not n:
+              print("::error::Boucle d'attente introuvable dans LoadLevelCtrl.cs")
+              sys.exit(1)
+
+          # 2) Logs d'étapes pour voir où ça bloque au prochain essai
+          def add_log(src, anchor, msg):
+              i = src.find(anchor)
+              if i < 0:
+                  print("Ancre absente :", anchor)
+                  return src
+              return src[:i] + 'UnityEngine.Debug.Log("[CI] ' + msg + '");\n\t\t\t' + src[i:]
+
+          s = add_log(s, "_asyncMerge = SceneManager.LoadSceneAsync(", "LoadLevelCtrl: chargement de la scene merge")
+          s = add_log(s, "PoolManager.BalancingBudgetMS = 50;", "LoadLevelCtrl: scene merge chargee, PoolManager demarre")
+          s = add_log(s, "startupFinished = true;", "LoadLevelCtrl: demarrage termine")
+
+          with open(path, "w", encoding="utf-8") as f:
+              f.write(s)
+          print("Patch écrit :", path)
+          PY
+
 
       # ----------------------------------------------------------
       # OVERLAY DE DIAGNOSTIC (affiche les erreurs dans le jeu)
