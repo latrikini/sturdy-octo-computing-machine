@@ -1,4 +1,4 @@
-name: Subway Surfers 2014 2 - APK to Unity iOS to IPA (GoFile)
+name: Subway Miami - APK to Unity iOS to IPA (GoFile)
 
 on:
   workflow_dispatch:
@@ -32,7 +32,7 @@ permissions:
   actions: read
 
 env:
-  IPA_NAME: "Subway Surfers 2014 by latrik"
+  IPA_NAME: "Subway Miami by latrik"
 
 jobs:
 
@@ -410,7 +410,7 @@ jobs:
         with:
           name: unity-export
           path: export.zip
-          retention-days: 3
+          retention-days: 7
 
       - name: Upload logs AssetRipper
         if: always()
@@ -2155,7 +2155,7 @@ jobs:
           }
 
           {
-            echo "# Subway Surfers 2014 - Rapport final"
+            echo "# Subway Miami - Rapport final"
             echo ""
             echo "Backend détecté : **${R_BACKEND:-inconnu}**"
             echo ""
