@@ -22,17 +22,10 @@ on:
         description: "Activer l'overlay de diagnostic dans le jeu"
         type: boolean
         default: true
-      texture_mode:
-        description: "Textures UI avec alpha : astc (léger) ou rgba32 (sans compression, plus net, plus lourd)"
-        type: choice
-        options:
-          - astc
-          - rgba32
-        default: astc
-      replace_all_shaders:
-        description: "Remplacer TOUS les shaders exportés par des gabarits simples (sinon seulement les non compilables)"
+      fix_textures:
+        description: "Forcer les réglages de texture iOS (ASTC) avant le build"
         type: boolean
-        default: false
+        default: true
 
 permissions:
   contents: read
@@ -484,8 +477,7 @@ jobs:
       UNITY_EMAIL: ${{ secrets.UNITY_EMAIL }}
       UNITY_PASSWORD: ${{ secrets.UNITY_PASSWORD }}
       UNITY_VERSION: ${{ inputs.unity_version }}
-      TEXTURE_MODE: ${{ inputs.texture_mode }}
-      REPLACE_ALL_SHADERS: ${{ inputs.replace_all_shaders }}
+      FIX_TEXTURES: ${{ inputs.fix_textures && '1' || '0' }}
 
     steps:
       - name: Libérer de l'espace disque
@@ -1029,6 +1021,145 @@ jobs:
                   print("ActiveTargetPlatformString -> ios")
           PY
 
+      - name: Diagnostic shaders / matériaux / textures alpha
+        shell: bash
+        run: |
+          set +e
+          R=src/ExportedProject/Assets
+
+          echo "=== Shaders exportés (nombre puis les 15 plus gros) ==="
+          find "$R" -name '*.shader' | wc -l
+          find "$R" -name '*.shader' -printf '%s %p\n' | sort -rn | head -n 15
+
+          echo "=== Matériaux sans shader (m_Shader fileID 0) ==="
+          grep -rl --include='*.mat' 'm_Shader: {fileID: 0}' "$R" | wc -l
+          grep -rl --include='*.mat' 'm_Shader: {fileID: 0}' "$R" | head -n 20
+
+          echo "=== Textures *alpha* ==="
+          find "$R" -iname '*alpha*' \( -name '*.png' -o -name '*.jpg' -o -name '*.tga' \) | head -n 40
+
+          echo "=== Nombre total de textures ==="
+          find "$R" \( -name '*.png' -o -name '*.jpg' -o -name '*.tga' \) | wc -l
+
+          exit 0
+
+      - name: Fusionner les textures alpha séparées (*_alpha)
+        shell: bash
+        run: |
+          set +e
+          python3 -m pip install --quiet pillow 2>/dev/null ||
+            python3 -m pip install --quiet --break-system-packages pillow 2>/dev/null || true
+
+          python3 - <<'PY'
+          import glob, os, re, sys
+
+          try:
+              from PIL import Image
+          except Exception as e:
+              print("Pillow indisponible, fusion ignorée :", e)
+              sys.exit(0)
+
+          root = "src/ExportedProject/Assets"
+          exts = (".png", ".tga", ".jpg")
+          files = [p for p in glob.glob(root + "/**/*", recursive=True) if p.lower().endswith(exts)]
+          by_key = {}
+          for p in files:
+              d, f = os.path.split(p)
+              stem = os.path.splitext(f)[0]
+              by_key[(d, stem.lower())] = p
+
+          pat = re.compile(r'^(.*?)[ _\-]?(alpha)$', re.I)
+          merged = 0
+          for p in files:
+              d, f = os.path.split(p)
+              stem = os.path.splitext(f)[0]
+              m = pat.match(stem)
+              if not m or not m.group(1):
+                  continue
+              base = by_key.get((d, m.group(1).lower()))
+              if not base or base == p:
+                  continue
+              try:
+                  b = Image.open(base).convert("RGBA")
+                  a = Image.open(p).convert("L")
+                  if a.size != b.size:
+                      a = a.resize(b.size, Image.LANCZOS)
+                  b.putalpha(a)
+                  b.save(base if base.lower().endswith(".png") else os.path.splitext(base)[0] + ".png")
+                  merged += 1
+                  print("Fusionné :", base, "<-", p)
+              except Exception as e:
+                  print("Échec :", base, p, e)
+
+          print("Textures fusionnées :", merged)
+          PY
+
+          exit 0
+
+      - name: Script CIFixTextures (réglages d'import iOS)
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          mkdir -p src/ExportedProject/Assets/Editor
+
+          cat > src/ExportedProject/Assets/Editor/CIFixTextures.cs <<'CSEOF'
+          using System;
+          using UnityEditor;
+          using UnityEngine;
+
+          public static class CIFixTextures
+          {
+              public static void Apply()
+              {
+                  if (Environment.GetEnvironmentVariable("FIX_TEXTURES") == "0")
+                  {
+                      Debug.Log("CIFixTextures: désactivé");
+                      return;
+                  }
+
+                  try
+                  {
+                      string[] guids = AssetDatabase.FindAssets("t:Texture2D", new[] { "Assets" });
+                      int changed = 0;
+
+                      AssetDatabase.StartAssetEditing();
+                      try
+                      {
+                          foreach (string guid in guids)
+                          {
+                              string path = AssetDatabase.GUIDToAssetPath(guid);
+                              var imp = AssetImporter.GetAtPath(path) as TextureImporter;
+                              if (imp == null) continue;
+
+                              imp.crunchedCompression = false;
+
+                              var ps = imp.GetPlatformTextureSettings("iPhone");
+                              ps.overridden = true;
+                              ps.format = TextureImporterFormat.ASTC_4x4;
+                              ps.compressionQuality = 0;
+                              if (ps.maxTextureSize < 2048) ps.maxTextureSize = 2048;
+                              imp.SetPlatformTextureSettings(ps);
+
+                              changed++;
+                          }
+                      }
+                      finally
+                      {
+                          AssetDatabase.StopAssetEditing();
+                      }
+
+                      AssetDatabase.SaveAssets();
+                      Debug.Log("CIFixTextures: " + changed + " textures réglées pour iOS (ASTC 4x4)");
+                  }
+                  catch (Exception e)
+                  {
+                      Debug.LogWarning("CIFixTextures: " + e);
+                  }
+              }
+          }
+          CSEOF
+
       # ----------------------------------------------------------
       # OVERLAY DE DIAGNOSTIC (affiche les erreurs dans le jeu)
       # ----------------------------------------------------------
@@ -1055,6 +1186,9 @@ jobs:
               bool show = false;
               UE.Vector2 scroll;
               string path;
+              string status = "";
+              float statusUntil;
+              UE.Rect logRect;
 
               [UE.RuntimeInitializeOnLoadMethod(
                   UE.RuntimeInitializeLoadType.BeforeSceneLoad)]
@@ -1077,7 +1211,10 @@ jobs:
 
                       SIO.File.WriteAllText(
                           path,
-                          "=== Subway Surfers diagnostic log ===\n");
+                          "=== Subway Surfers diagnostic log ===\n" +
+                          "persistentDataPath: " + UE.Application.persistentDataPath + "\n" +
+                          "platform: " + UE.Application.platform + "\n" +
+                          "unity: " + UE.Application.unityVersion + "\n\n");
                   }
                   catch
                   {
@@ -1097,16 +1234,17 @@ jobs:
                   string line = "[" + type + "] " + msg;
 
                   if (type == UE.LogType.Error ||
-                      type == UE.LogType.Exception)
+                      type == UE.LogType.Exception ||
+                      type == UE.LogType.Assert)
                   {
                       errors.Add(line);
-                      if (errors.Count > 20)
+                      if (errors.Count > 200)
                           errors.RemoveAt(0);
                   }
                   else
                   {
                       logs.Add(line);
-                      if (logs.Count > 15)
+                      if (logs.Count > 200)
                           logs.RemoveAt(0);
                   }
 
@@ -1122,6 +1260,48 @@ jobs:
                   }
               }
 
+              // Défilement au doigt (le ScrollView IMGUI ne suit pas toujours le toucher sur iOS)
+              void Update()
+              {
+                  if (!show || UE.Input.touchCount != 1) return;
+
+                  var t = UE.Input.GetTouch(0);
+                  if (t.phase != UE.TouchPhase.Moved) return;
+
+                  float guiY = UE.Screen.height - t.position.y;
+                  if (guiY >= logRect.y && guiY <= logRect.yMax)
+                      scroll.y += t.deltaPosition.y;
+              }
+
+              void CopyAll()
+              {
+                  string all = "";
+
+                  try
+                  {
+                      if (path != null && SIO.File.Exists(path))
+                          all = SIO.File.ReadAllText(path);
+                  }
+                  catch {}
+
+                  if (all.Length == 0)
+                  {
+                      all =
+                          "ERREURS (" + errors.Count + ")\n" +
+                          string.Join("\n---\n", errors.ToArray()) +
+                          "\n\nLOGS\n" +
+                          string.Join("\n", logs.ToArray());
+                  }
+
+                  if (all.Length > 400000)
+                      all = all.Substring(all.Length - 400000);
+
+                  UE.GUIUtility.systemCopyBuffer = all;
+
+                  status = "COPIÉ : " + all.Length + " caractères";
+                  statusUntil = UE.Time.realtimeSinceStartup + 4f;
+              }
+
               void OnGUI()
               {
                   int fs = UE.Mathf.Max(14, UE.Screen.height / 70);
@@ -1133,13 +1313,33 @@ jobs:
 
                   float top = UE.Screen.height * 0.05f;
                   float bw = fs * 7.5f;
+                  float bw2 = fs * 11f;
                   float bh = fs * 2.4f;
+                  float x = 10;
 
                   if (UE.GUI.Button(
-                      new UE.Rect(10, top, bw, bh),
+                      new UE.Rect(x, top, bw, bh),
                       show ? "LOG: ON" : "LOG: OFF", btn))
                   {
                       show = !show;
+                  }
+
+                  x += bw + 10;
+
+                  if (show)
+                  {
+                      if (UE.GUI.Button(new UE.Rect(x, top, bw2, bh), "COPIER TOUT", btn))
+                          CopyAll();
+
+                      x += bw2 + 10;
+
+                      if (UE.GUI.Button(new UE.Rect(x, top, bw * 0.8f, bh), "HAUT", btn))
+                          scroll.y = 0f;
+
+                      x += bw * 0.8f + 10;
+
+                      if (UE.GUI.Button(new UE.Rect(x, top, bw * 0.8f, bh), "BAS", btn))
+                          scroll.y = 1000000f;
                   }
 
                   if (!show) return;
@@ -1152,578 +1352,30 @@ jobs:
 
                   style.normal.textColor = UE.Color.white;
 
-                  string text =
-                      "ERREURS (" + errors.Count + ")\n" +
-                      string.Join("\n---\n", errors.ToArray()) +
-                      "\n\nLOGS\n" +
-                      string.Join("\n", logs.ToArray());
+                  // Affichage limité aux derniers messages (un texte trop long casse l'IMGUI).
+                  // "COPIER TOUT" copie le fichier complet.
+                  int fromE = UE.Mathf.Max(0, errors.Count - 30);
+                  int fromL = UE.Mathf.Max(0, logs.Count - 20);
 
-                  var r = new UE.Rect(
+                  string text =
+                      (UE.Time.realtimeSinceStartup < statusUntil ? status + "\n\n" : "") +
+                      "ERREURS (" + errors.Count + ")\n" +
+                      string.Join("\n---\n", errors.GetRange(fromE, errors.Count - fromE).ToArray()) +
+                      "\n\nLOGS\n" +
+                      string.Join("\n", logs.GetRange(fromL, logs.Count - fromL).ToArray());
+
+                  logRect = new UE.Rect(
                       10, top + bh + 10,
                       UE.Screen.width - 20,
                       UE.Screen.height * 0.5f);
 
-                  UE.GUI.Box(r, "");
+                  UE.GUI.Box(logRect, "");
 
-                  UE.GUILayout.BeginArea(r);
+                  UE.GUILayout.BeginArea(logRect);
                   scroll = UE.GUILayout.BeginScrollView(scroll);
                   UE.GUILayout.Label(text, style);
                   UE.GUILayout.EndScrollView();
                   UE.GUILayout.EndArea();
-              }
-          }
-          EOF
-
-      # ----------------------------------------------------------
-      # CORRECTIFS TEXTURES / SHADERS (alpha perdu, shaders non compilables)
-      # ----------------------------------------------------------
-
-      - name: Installer Pillow
-        run: |
-          python3 -c "import PIL" 2>/dev/null || pip install --quiet pillow || sudo apt-get install -y -qq python3-pil
-
-      - name: Diagnostic textures / shaders / matériaux (avant correctifs)
-        shell: bash
-        run: |
-          set -uo pipefail
-          mkdir -p logs
-          python3 - <<'PY'
-          import os, re, collections
-          from PIL import Image
-          Image.MAX_IMAGE_PIXELS = None
-
-          ROOT = 'src/ExportedProject'
-          A = ROOT + '/Assets'
-          BUILTIN = '0000000000000000f000000000000000'
-          out = []
-
-          def P(s=''):
-              print(s)
-              out.append(s)
-
-          def rd(p):
-              try:
-                  return open(p, encoding='utf-8', errors='replace').read()
-              except Exception:
-                  return ''
-
-          P('=== Espace colorimétrique ===')
-          m = re.search(r'm_ActiveColorSpace:\s*(\d+)', rd(ROOT + '/ProjectSettings/ProjectSettings.asset'))
-          P('m_ActiveColorSpace = %s (0=Gamma, 1=Linear)' % (m.group(1) if m else '?'))
-
-          P('')
-          P('=== Shaders exportés ===')
-          shaders = {}
-          for dp, dn, fn in os.walk(A):
-              for f in sorted(fn):
-                  if not f.lower().endswith('.shader'):
-                      continue
-                  p = os.path.join(dp, f)
-                  t = rd(p)
-                  nm = re.search(r'Shader\s+"([^"]+)"', t)
-                  nm = nm.group(1) if nm else '?'
-                  if 'SubProgram' in t:
-                      kind = 'DESASSEMBLE (non compilable)'
-                  elif re.search(r'CGPROGRAM|HLSLPROGRAM|CGINCLUDE|GLSLPROGRAM|#pragma surface', t):
-                      kind = 'code'
-                  elif 'SetTexture' in t:
-                      kind = 'fixed-function'
-                  else:
-                      kind = 'VIDE/inconnu'
-                  g = re.search(r'guid:\s*([0-9a-f]{32})', rd(p + '.meta'))
-                  shaders[g.group(1) if g else p] = (nm, p, kind)
-                  P('  [%s] %s  (%s, %d octets)' % (kind, nm, os.path.relpath(p, A), len(t)))
-          P('Total shaders : %d' % len(shaders))
-
-          P('')
-          P('=== Matériaux : shaders utilisés ===')
-          cnt = collections.Counter()
-          missing = []
-          alpha_props = []
-          for dp, dn, fn in os.walk(A):
-              for f in sorted(fn):
-                  if not f.lower().endswith('.mat'):
-                      continue
-                  p = os.path.join(dp, f)
-                  rel = os.path.relpath(p, A)
-                  t = rd(p)
-                  s = re.search(r'm_Shader:\s*\{fileID:\s*(-?\d+)(?:,\s*guid:\s*([0-9a-fA-F]+))?', t)
-                  if not s:
-                      cnt['<aucun m_Shader>'] += 1
-                      missing.append((rel, 'pas de m_Shader'))
-                      continue
-                  fid, g = s.group(1), s.group(2)
-                  if fid == '0':
-                      label = 'MANQUANT (fileID 0)'
-                      missing.append((rel, label))
-                  elif g == BUILTIN:
-                      label = 'builtin#' + fid
-                  elif g in shaders:
-                      label = shaders[g][0]
-                  else:
-                      label = 'MANQUANT guid=' + str(g)
-                      missing.append((rel, label))
-                  cnt[label] += 1
-                  for am in re.finditer(r'-\s*(_\w*[Aa]lpha\w*):', t):
-                      alpha_props.append((rel, am.group(1)))
-          for k, v in cnt.most_common():
-              P('  %4d  %s' % (v, k))
-          P('Matériaux au shader manquant : %d' % len(missing))
-          for rel, why in missing[:80]:
-              P('  MISSING-SHADER  %s  -> %s' % (rel, why))
-          P('Propriétés *alpha* dans les matériaux : %d' % len(alpha_props))
-          for rel, prop in alpha_props[:60]:
-              P('  ALPHA-PROP  %s  %s' % (rel, prop))
-
-          P('')
-          P('=== Textures ===')
-          KEYS = ['textureType', 'textureFormat', 'textureCompression', 'crunchedCompression',
-                  'sRGBTexture', 'linearTexture', 'enableMipMap', 'alphaUsage', 'alphaSource',
-                  'alphaIsTransparency', 'maxTextureSize', 'npotScale', 'spriteMode']
-
-          def mv(t, k):
-              m = re.search(r'^\s*%s:\s*(.*)$' % re.escape(k), t, re.M)
-              return m.group(1).strip() if m else '-'
-
-          fmts = collections.Counter()
-          alpha_files = []
-          lines = []
-          n = 0
-          for dp, dn, fn in os.walk(A):
-              for f in sorted(fn):
-                  low = f.lower()
-                  if not low.endswith(('.png', '.jpg', '.jpeg', '.tga', '.bmp', '.psd')):
-                      continue
-                  n += 1
-                  p = os.path.join(dp, f)
-                  rel = os.path.relpath(p, A)
-                  if 'alpha' in low:
-                      alpha_files.append(rel)
-                  meta = rd(p + '.meta')
-                  info = ''
-                  try:
-                      im = Image.open(p)
-                      size = '%dx%d' % im.size
-                      mode = im.mode
-                      if 'A' in im.getbands():
-                          ex = im.getchannel('A').getextrema()
-                          info = '%s %s alpha=%s' % (size, mode, ex)
-                      else:
-                          info = '%s %s sans-alpha' % (size, mode)
-                  except Exception as e:
-                      info = 'illisible (%s)' % type(e).__name__
-                  fmts[mv(meta, 'textureFormat')] += 1
-                  d = ' '.join('%s=%s' % (k, mv(meta, k)) for k in KEYS)
-                  lines.append('  TEX %s | %s | %s' % (rel, info, d))
-          P('Textures image trouvées : %d' % n)
-          P('Répartition textureFormat (meta AssetRipper) : %s' % dict(fmts))
-          P('Fichiers *alpha* : %d' % len(alpha_files))
-          for r in alpha_files[:80]:
-              P('  ALPHA-FILE  %s' % r)
-          P('--- détail des 150 premières textures (tout est dans texture_diag.txt) ---')
-          for l in lines[:150]:
-              print(l)
-          out.extend(lines)
-
-          P('')
-          P('=== Atlas NGUI (mSprites) ===')
-          na = 0
-          for dp, dn, fn in os.walk(A):
-              for f in fn:
-                  if f.lower().endswith(('.prefab', '.asset')):
-                      p = os.path.join(dp, f)
-                      try:
-                          if os.path.getsize(p) < 5000000 and 'mSprites' in rd(p):
-                              na += 1
-                              if na <= 20:
-                                  P('  ATLAS ' + os.path.relpath(p, A))
-                      except Exception:
-                          pass
-          P('Atlas / objets avec mSprites : %d' % na)
-
-          os.makedirs('logs', exist_ok=True)
-          open('logs/texture_diag.txt', 'w', encoding='utf-8').write('\n'.join(out))
-          print('-> logs/texture_diag.txt')
-          PY
-          cp logs/texture_diag.txt logs/texture_diag_before.txt || true
-
-      - name: Correctif alpha séparé (fusion des textures *_alpha)
-        shell: bash
-        run: |
-          set -uo pipefail
-          python3 - <<'PY' 2>&1 | tee logs/alpha_merge.log
-          import os, re
-          from PIL import Image
-          Image.MAX_IMAGE_PIXELS = None
-
-          A = 'src/ExportedProject/Assets'
-          EXT = ('.png', '.jpg', '.jpeg', '.tga', '.bmp')
-          pat = re.compile(r'^(?P<base>.+?)[ _\-\.]*alpha(?:[ _\-\.]*\d+)?$', re.I)
-
-          index = {}
-          alphas = []
-          for dp, dn, fn in os.walk(A):
-              for f in fn:
-                  if not f.lower().endswith(EXT):
-                      continue
-                  stem = os.path.splitext(f)[0]
-                  p = os.path.join(dp, f)
-                  m = pat.match(stem)
-                  if m:
-                      alphas.append((p, m.group('base')))
-                  index.setdefault(stem.lower(), []).append(p)
-
-          print('Textures *alpha* trouvées : %d' % len(alphas))
-          merged = skipped = 0
-          for ap, base in alphas:
-              cands = [c for c in index.get(base.lower(), []) if c != ap]
-              same = [c for c in cands if os.path.dirname(c) == os.path.dirname(ap)]
-              cands = same or cands
-              if len(cands) != 1:
-                  print('  ?? pas de texture de base unique pour %s (candidats: %d)' % (os.path.relpath(ap, A), len(cands)))
-                  skipped += 1
-                  continue
-              bp = cands[0]
-              if not bp.lower().endswith('.png'):
-                  print('  ?? base non PNG, ignorée : %s' % os.path.relpath(bp, A))
-                  skipped += 1
-                  continue
-              try:
-                  base_im = Image.open(bp).convert('RGBA')
-                  a_im = Image.open(ap).convert('RGBA')
-                  a_ch = a_im.getchannel('R')
-                  lo, hi = base_im.getchannel('A').getextrema()
-                  if lo != 255:
-                      print('  == %s a déjà un alpha, ignorée' % os.path.relpath(bp, A))
-                      skipped += 1
-                      continue
-                  if a_ch.size != base_im.size:
-                      a_ch = a_ch.resize(base_im.size, Image.BILINEAR)
-                  base_im.putalpha(a_ch)
-                  base_im.save(bp, 'PNG')
-                  merged += 1
-                  print('  ++ alpha fusionné : %s <- %s' % (os.path.relpath(bp, A), os.path.relpath(ap, A)))
-              except Exception as e:
-                  print('  !! échec %s : %s' % (os.path.relpath(bp, A), e))
-                  skipped += 1
-          print('Fusions : %d, ignorées : %d' % (merged, skipped))
-          PY
-
-      - name: Correctif shaders exportés non compilables
-        shell: bash
-        run: |
-          set -uo pipefail
-          python3 - <<'PY' 2>&1 | tee logs/shader_fix.log
-          import os, re
-
-          A = 'src/ExportedProject/Assets'
-          FORCE = os.environ.get('REPLACE_ALL_SHADERS', 'false').lower() == 'true'
-
-          HEAD = '''Shader "__NAME__"
-          {
-              Properties
-              {
-                  _MainTex ("Base (RGB) Trans (A)", 2D) = "white" {}
-                  _Color ("Tint", Color) = (1,1,1,1)
-              }
-              SubShader
-              {
-                  LOD 100
-                  Tags { __TAGS__ }
-                  Cull __CULL__
-                  Lighting Off
-                  ZWrite __ZWRITE__
-                  __BLEND__
-                  Pass
-                  {
-                      CGPROGRAM
-                      #pragma vertex vert
-                      #pragma fragment frag
-                      #include "UnityCG.cginc"
-
-                      sampler2D _MainTex;
-                      float4 _MainTex_ST;
-                      fixed4 _Color;
-
-                      struct appdata_t
-                      {
-                          float4 vertex : POSITION;
-                          float2 texcoord : TEXCOORD0;
-                          fixed4 color : COLOR;
-                      };
-
-                      struct v2f
-                      {
-                          float4 vertex : SV_POSITION;
-                          float2 texcoord : TEXCOORD0;
-                          fixed4 color : COLOR;
-                      };
-
-                      v2f vert (appdata_t v)
-                      {
-                          v2f o;
-                          o.vertex = UnityObjectToClipPos(v.vertex);
-                          o.texcoord = TRANSFORM_TEX(v.texcoord, _MainTex);
-                          o.color = v.color;
-                          return o;
-                      }
-
-                      fixed4 frag (v2f i) : SV_Target
-                      {
-                          __FRAG__
-                      }
-                      ENDCG
-                  }
-              }
-          }
-          '''
-
-          TR = '"Queue"="Transparent" "IgnoreProjector"="True" "RenderType"="Transparent"'
-          OP = '"Queue"="Geometry" "RenderType"="Opaque"'
-          F_COL = 'return tex2D(_MainTex, i.texcoord) * i.color * _Color;'
-          F_TXT = 'fixed4 c = i.color * _Color; c.a *= tex2D(_MainTex, i.texcoord).a; return c;'
-
-          def make(name, kind):
-              if kind == 'premult':
-                  d = dict(TAGS=TR, CULL='Off', ZWRITE='Off', BLEND='Blend One OneMinusSrcAlpha', FRAG=F_COL)
-              elif kind == 'text':
-                  d = dict(TAGS=TR, CULL='Off', ZWRITE='Off', BLEND='Blend SrcAlpha OneMinusSrcAlpha', FRAG=F_TXT)
-              elif kind == 'additive':
-                  d = dict(TAGS=TR, CULL='Off', ZWRITE='Off', BLEND='Blend SrcAlpha One', FRAG=F_COL)
-              elif kind == 'transparent':
-                  d = dict(TAGS=TR, CULL='Off', ZWRITE='Off', BLEND='Blend SrcAlpha OneMinusSrcAlpha', FRAG=F_COL)
-              else:
-                  d = dict(TAGS=OP, CULL='Back', ZWRITE='On', BLEND='', FRAG=F_COL)
-              s = HEAD.replace('__NAME__', name)
-              for k, v in d.items():
-                  s = s.replace('__%s__' % k, v)
-              return s
-
-          def classify(name):
-              n = name.lower()
-              if 'premult' in n:
-                  return 'premult'
-              if 'text' in n or 'font' in n:
-                  return 'text'
-              if 'additive' in n or '/add' in n or ' add' in n:
-                  return 'additive'
-              if any(k in n for k in ('transparent', 'colored', 'ui', 'gui', 'sprite', 'particle', 'alpha', 'blend', 'fade')):
-                  return 'transparent'
-              return 'opaque'
-
-          changed = kept = 0
-          for dp, dn, fn in os.walk(A):
-              for f in fn:
-                  if not f.lower().endswith('.shader'):
-                      continue
-                  p = os.path.join(dp, f)
-                  t = open(p, encoding='utf-8', errors='replace').read()
-                  m = re.search(r'Shader\s+"([^"]+)"', t)
-                  if not m:
-                      print('  ?? pas de nom de shader : %s' % p)
-                      continue
-                  name = m.group(1)
-                  if name.startswith('Hidden/Internal'):
-                      continue
-                  compilable = bool(re.search(r'CGPROGRAM|HLSLPROGRAM|CGINCLUDE|#pragma surface', t)) and 'SubProgram' not in t
-                  if compilable and not FORCE:
-                      kept += 1
-                      print('  garde  : %s' % name)
-                      continue
-                  kind = classify(name)
-                  with open(p, 'w', encoding='utf-8', newline='\n') as fh:
-                      fh.write(make(name, kind))
-                  changed += 1
-                  print('  REMPLACE: %-45s -> gabarit %s' % (name, kind))
-          print('Shaders remplacés : %d, conservés : %d (REPLACE_ALL_SHADERS=%s)' % (changed, kept, FORCE))
-          PY
-
-      - name: Créer script CIAssetFix (réglages textures iOS, matériaux, shaders)
-        run: |
-          mkdir -p src/ExportedProject/Assets/Editor
-
-          cat > src/ExportedProject/Assets/Editor/CIAssetFix.cs <<'EOF'
-          using System;
-          using System.Collections.Generic;
-          using System.IO;
-          using System.Linq;
-          using System.Text;
-          using UnityEditor;
-          using UnityEngine;
-
-          public static class CIAssetFix
-          {
-              static readonly StringBuilder Log = new StringBuilder();
-
-              static void L(string s)
-              {
-                  Log.AppendLine(s);
-                  Debug.Log("CIFIX: " + s);
-              }
-
-              public static void Apply()
-              {
-                  try { FixColorSpace(); } catch (Exception e) { L("ColorSpace EXC " + e.Message); }
-                  try { FixTextures(); } catch (Exception e) { L("Textures EXC " + e); }
-                  try { FixMaterials(); } catch (Exception e) { L("Materials EXC " + e); }
-                  try { FixAlwaysIncluded(); } catch (Exception e) { L("AlwaysIncluded EXC " + e); }
-
-                  try
-                  {
-                      string p = Path.GetFullPath(Path.Combine(Application.dataPath, "..", "ci_assetfix.txt"));
-                      File.WriteAllText(p, Log.ToString());
-                  }
-                  catch (Exception) { }
-              }
-
-              static void FixColorSpace()
-              {
-                  L("ColorSpace avant : " + PlayerSettings.colorSpace);
-                  if (PlayerSettings.colorSpace != ColorSpace.Gamma)
-                      PlayerSettings.colorSpace = ColorSpace.Gamma;
-                  L("ColorSpace apres : " + PlayerSettings.colorSpace);
-              }
-
-              static bool IsUi(string path, TextureImporter imp)
-              {
-                  if (imp.textureType == TextureImporterType.Sprite) return true;
-                  string p = path.ToLowerInvariant();
-                  string[] keys = { "atlas", "/ui", "gui", "hud", "menu", "icon", "font", "button", "logo", "popup", "loading", "screen" };
-                  return keys.Any(k => p.Contains(k));
-              }
-
-              static void FixTextures()
-              {
-                  bool rgba32 = string.Equals(Environment.GetEnvironmentVariable("TEXTURE_MODE"), "rgba32", StringComparison.OrdinalIgnoreCase);
-                  string[] guids = AssetDatabase.FindAssets("t:Texture2D", new[] { "Assets" });
-                  L("Textures : " + guids.Length + " (mode " + (rgba32 ? "rgba32 pour l'UI avec alpha" : "astc") + ")");
-
-                  int n = 0, withAlpha = 0, ui = 0;
-                  AssetDatabase.StartAssetEditing();
-                  try
-                  {
-                      foreach (string guid in guids)
-                      {
-                          string path = AssetDatabase.GUIDToAssetPath(guid);
-                          var imp = AssetImporter.GetAtPath(path) as TextureImporter;
-                          if (imp == null) continue;
-
-                          bool hasAlpha = false;
-                          try { hasAlpha = imp.DoesSourceTextureHaveAlpha(); } catch (Exception) { }
-                          bool isUi = IsUi(path, imp);
-                          if (hasAlpha) withAlpha++;
-                          if (isUi) ui++;
-
-                          if (hasAlpha)
-                          {
-                              imp.alphaSource = TextureImporterAlphaSource.FromInput;
-                              imp.alphaIsTransparency = true;
-                          }
-
-                          imp.crunchedCompression = false;
-
-                          if (isUi)
-                          {
-                              imp.mipmapEnabled = false;
-                              imp.npotScale = TextureImporterNPOTScale.None;
-                          }
-
-                          if (imp.textureType == TextureImporterType.Default || imp.textureType == TextureImporterType.Sprite)
-                          {
-                              var ps = imp.GetPlatformTextureSettings("iPhone");
-                              ps.name = "iPhone";
-                              ps.overridden = true;
-                              ps.maxTextureSize = Mathf.Min(Mathf.Max(imp.maxTextureSize, 32), 2048);
-                              ps.crunchedCompression = false;
-                              ps.allowsAlphaSplitting = false;
-
-                              if (rgba32 && isUi && hasAlpha)
-                              {
-                                  ps.format = TextureImporterFormat.RGBA32;
-                                  ps.textureCompression = TextureImporterCompression.Uncompressed;
-                              }
-                              else
-                              {
-                                  ps.format = (isUi && hasAlpha) ? TextureImporterFormat.ASTC_4x4 : TextureImporterFormat.ASTC_6x6;
-                                  ps.textureCompression = TextureImporterCompression.Compressed;
-                                  ps.compressionQuality = isUi ? 100 : 50;
-                              }
-                              imp.SetPlatformTextureSettings(ps);
-                          }
-
-                          imp.SaveAndReimport();
-                          n++;
-                      }
-                  }
-                  finally
-                  {
-                      AssetDatabase.StopAssetEditing();
-                  }
-                  AssetDatabase.SaveAssets();
-                  L("Textures reglees : " + n + " (avec alpha : " + withAlpha + ", UI : " + ui + ")");
-              }
-
-              static void FixMaterials()
-              {
-                  Shader fallback = Shader.Find("Unlit/Transparent Colored");
-                  L("Shader de secours 'Unlit/Transparent Colored' : " + (fallback != null ? "OK" : "INTROUVABLE"));
-
-                  var counts = new Dictionary<string, int>();
-                  int fixedCount = 0;
-                  foreach (string guid in AssetDatabase.FindAssets("t:Material", new[] { "Assets" }))
-                  {
-                      string path = AssetDatabase.GUIDToAssetPath(guid);
-                      var m = AssetDatabase.LoadAssetAtPath<Material>(path);
-                      if (m == null) continue;
-
-                      string sn = m.shader != null ? m.shader.name : "<null>";
-                      bool bad = m.shader == null || sn.Contains("InternalErrorShader");
-                      if (bad && fallback != null)
-                      {
-                          L("Materiau sans shader valide, remplace : " + path + " (" + sn + ")");
-                          m.shader = fallback;
-                          EditorUtility.SetDirty(m);
-                          fixedCount++;
-                          sn = fallback.name + " (secours)";
-                      }
-                      int c;
-                      counts.TryGetValue(sn, out c);
-                      counts[sn] = c + 1;
-                  }
-                  foreach (var kv in counts.OrderByDescending(k => k.Value))
-                      L("Shader " + kv.Key + " : " + kv.Value + " materiaux");
-                  AssetDatabase.SaveAssets();
-                  L("Materiaux corriges : " + fixedCount);
-              }
-
-              static void FixAlwaysIncluded()
-              {
-                  var all = AssetDatabase.LoadAllAssetsAtPath("ProjectSettings/GraphicsSettings.asset");
-                  if (all == null || all.Length == 0) { L("GraphicsSettings introuvable"); return; }
-
-                  var so = new SerializedObject(all[0]);
-                  var arr = so.FindProperty("m_AlwaysIncludedShaders");
-                  if (arr == null) { L("m_AlwaysIncludedShaders introuvable"); return; }
-
-                  var present = new HashSet<UnityEngine.Object>();
-                  for (int i = 0; i < arr.arraySize; i++)
-                      present.Add(arr.GetArrayElementAtIndex(i).objectReferenceValue);
-
-                  int added = 0;
-                  foreach (string guid in AssetDatabase.FindAssets("t:Shader", new[] { "Assets" }))
-                  {
-                      var sh = AssetDatabase.LoadAssetAtPath<Shader>(AssetDatabase.GUIDToAssetPath(guid));
-                      if (sh == null || present.Contains(sh)) continue;
-                      string n = sh.name;
-                      if (!(n.StartsWith("Unlit/") || n.StartsWith("Hidden/Unlit"))) continue;
-                      arr.arraySize++;
-                      arr.GetArrayElementAtIndex(arr.arraySize - 1).objectReferenceValue = sh;
-                      added++;
-                      L("Always Included Shaders + " + n);
-                  }
-                  so.ApplyModifiedProperties();
-                  AssetDatabase.SaveAssets();
-                  L("Shaders ajoutes a Always Included : " + added);
               }
           }
           EOF
@@ -1786,8 +1438,7 @@ jobs:
                           ManagedStrippingLevel.Disabled);
           #endif
 
-                      // Correctifs textures / matériaux / shaders (voir CIAssetFix.cs)
-                      CIAssetFix.Apply();
+                      CIFixTextures.Apply();
 
                       var options = new BuildPlayerOptions
                       {
@@ -1855,7 +1506,7 @@ jobs:
           docker run --rm \
             -e UNITY_EMAIL \
             -e UNITY_PASSWORD \
-            -e TEXTURE_MODE \
+            -e FIX_TEXTURES \
             -v "$PWD/src/ExportedProject:/project" \
             -v "$PWD/logs:/logs" \
             "$IMAGE" bash -c '
@@ -1925,19 +1576,85 @@ jobs:
 
           echo "Build Unity terminé"
 
-      - name: Diagnostic post-build (shaders / textures / CIFIX)
+      - name: Résumé shaders et textures du build
         if: always()
         shell: bash
         run: |
-          cp src/ExportedProject/ci_assetfix.txt logs/ 2>/dev/null || true
+          set +e
+          L=logs/unity_build.log
+          [ -f "$L" ] || exit 0
+
+          echo "=== Lignes shader / texture / CIFixTextures du log Unity ==="
+          grep -iE 'shader (error|warning)|shader .*(not supported|not found)|CIFixTextures|missing (shader|material|texture)' "$L" |
+            sort | uniq -c | sort -rn | head -n 60
+
+          exit 0
+
+      - name: Envoyer tous les logs et listes sur GoFile
+        if: always()
+        shell: bash
+        run: |
+          set +e
+          R=src/ExportedProject/Assets
+          mkdir -p logs report
+
           {
-            echo "=== Lignes CIFIX ==="
-            grep -a 'CIFIX:' logs/unity_build.log | head -n 300 || true
-            echo "=== Erreurs de shaders ==="
-            grep -aiE 'Shader error|Shader warning|InternalErrorShader|unsupported|Missing' logs/unity_build.log | sort -u | head -n 150 || true
-            echo "=== Textures / matériaux (erreurs) ==="
-            grep -aiE 'texture|material' logs/unity_build.log | grep -aiE 'error|fail|warning' | sort -u | head -n 100 || true
-          } | tee logs/texture_postbuild.txt
+            echo "=== Shaders exportés ==="
+            find "$R" -name '*.shader' -printf '%s %p\n' | sort -rn
+            echo
+            echo "=== Matériaux sans shader (m_Shader fileID 0) ==="
+            grep -rl --include='*.mat' 'm_Shader: {fileID: 0}' "$R"
+            echo
+            echo "=== Textures *alpha* ==="
+            find "$R" -iname '*alpha*' \( -name '*.png' -o -name '*.jpg' -o -name '*.tga' \)
+            echo
+            echo "=== Toutes les textures (taille, chemin) ==="
+            find "$R" \( -name '*.png' -o -name '*.jpg' -o -name '*.tga' \) -printf '%s %p\n' | sort -rn
+            echo
+            echo "=== Lignes shader / texture / CIFixTextures du log Unity ==="
+            grep -iE 'shader (error|warning)|shader .*(not supported|not found)|CIFixTextures|missing (shader|material|texture)' logs/unity_build.log 2>/dev/null |
+              sort | uniq -c | sort -rn
+            echo
+            echo "=== Toutes les erreurs et warnings C# ==="
+            grep -E '(error|warning) CS[0-9]+' logs/unity_build.log 2>/dev/null | sort -u
+          } > report/diagnostic.txt 2>&1
+
+          find src/ExportedProject -type f -printf '%s %p\n' 2>/dev/null | sort -k2 > report/liste_fichiers_projet.txt
+          cp -r logs report/logs 2>/dev/null
+
+          (cd report && zip -qr ../unity-logs-complets.zip .)
+          ls -lh unity-logs-complets.zip
+
+          RESP=""
+          for i in 1 2 3; do
+            RESP=$(curl -fsS --retry 2 \
+              -F "file=@unity-logs-complets.zip" \
+              https://upload.gofile.io/uploadfile || true)
+
+            if [ "$(echo "$RESP" | jq -r '.status // empty')" = "ok" ]; then
+              break
+            fi
+
+            echo "Tentative $i échouée : $RESP"
+            sleep 5
+          done
+
+          URL=$(echo "$RESP" | jq -r '.data.downloadPage // empty')
+
+          if [ -n "$URL" ]; then
+            echo "=============================="
+            echo "LOGS COMPLETS : $URL"
+            echo "=============================="
+            {
+              echo "## Logs complets (zip)"
+              echo ""
+              echo "$URL"
+            } >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "::warning::Upload GoFile des logs échoué"
+          fi
+
+          exit 0
 
       - name: Upload logs Unity
         if: always()
