@@ -1570,6 +1570,8 @@ jobs:
               string path;
               string status = "";
               float statusUntil;
+              float nextHb;
+              int hbCount;
               UE.Rect logRect;
 
               [UE.RuntimeInitializeOnLoadMethod(
@@ -1602,6 +1604,16 @@ jobs:
                   {
                       path = null;
                   }
+
+                  try
+                  {
+                      UE.Debug.unityLogger.logEnabled = true;
+                      UE.Debug.unityLogger.filterLogType = UE.LogType.Log;
+                  }
+                  catch {}
+
+                  UE.SceneManagement.SceneManager.sceneLoaded += (s, m) =>
+                      OnLog("sceneLoaded: " + s.name + " (" + m + ")", "", UE.LogType.Log);
 
                   UE.Application.logMessageReceived += OnLog;
               }
@@ -1645,6 +1657,19 @@ jobs:
               // Défilement au doigt (le ScrollView IMGUI ne suit pas toujours le toucher sur iOS)
               void Update()
               {
+                  if (hbCount < 30 && UE.Time.realtimeSinceStartup > nextHb)
+                  {
+                      nextHb = UE.Time.realtimeSinceStartup + 5f;
+                      hbCount++;
+                      OnLog(
+                          "HB t=" + (int)UE.Time.realtimeSinceStartup +
+                          " scene=" + UE.SceneManagement.SceneManager.GetActiveScene().name +
+                          " timeScale=" + UE.Time.timeScale +
+                          " fps=" + (1f / UE.Mathf.Max(0.0001f, UE.Time.smoothDeltaTime)).ToString("0") +
+                          " objs=" + UE.Object.FindObjectsOfType<UE.MonoBehaviour>().Length,
+                          "", UE.LogType.Log);
+                  }
+
                   if (!show || UE.Input.touchCount != 1) return;
 
                   var t = UE.Input.GetTouch(0);
