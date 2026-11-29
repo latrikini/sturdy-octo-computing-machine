@@ -1,4 +1,4 @@
-name: Ashuni Berlin etapes A, B et C (k)
+name: Ashuni Berlin etapes A, B et C (m)
 
 # ETAPE A : base Berlin 1.92.0 -> "Ashuni Berlin" (com.ashuni.lol)
 # Fichier a mettre dans .github/workflows/ashuni_berlin_a.yml (depot prive).
@@ -11,6 +11,10 @@ name: Ashuni Berlin etapes A, B et C (k)
 # Version k : splash Unity = on active m_ShowUnitySplashScreen dans globalgamemanagers (texture de Berlin inchangee),
 #             routes = copie des octets bruts (le web n'a pas de typetree) avec remappage des PPtr par nom de GameObject,
 #             fichier GoFile nomme "Latrik Berlin extra.ipa".
+# Version l : icones = roue dentee dessinee par le script (le b64 etait corrompu), routes = remappage etendu + diagnostics,
+#             + Save : le dossier Save/ du depot (cloud, local) remplace Documents/Save au lancement (dylib).
+# Version m : routes v2 = objet ignore si la structure web != Berlin (au lieu d'ecrire des octets decales),
+#             PPtr sans correspondance = valeur d'origine de Berlin gardee (au lieu de 0), rapport detaille + routes_log.txt dans l'artifact.
 # Pas encore : v1.92.0 -> v1 (affichage), High Score, retrait des autres lignes Settings.
 # Le zip sortant n'est pas signe : signe-le avec Esign comme d'habitude.
 
@@ -31,7 +35,7 @@ on:
         type: boolean
         default: true
       splash:
-        description: "Splash Unity au lancement (active m_ShowUnitySplashScreen) - decocher pour tester sans"
+        description: "Splash Unity au lancement (active m_ShowUnitySplashScreen, texture d'origine) - decocher pour tester sans"
         type: boolean
         default: true
       chrono:
@@ -61,6 +65,17 @@ on:
       routes_url:
         description: "Lien du .data.unityweb (routes)"
         default: "https://build-cdn.ashuni.lol/Build/releases/legacy-lite-20261103-v1/dd7fd6588e52ac912102f5fd/normal.data.unityweb"
+      save:
+        description: "Save par defaut : le dossier Save/ du depot (cloud, local) remplace Documents/Save au lancement"
+        type: boolean
+        default: true
+      save_mode:
+        description: "Save : remplacer au 1er lancement de chaque nouveau build, ou a chaque lancement"
+        type: choice
+        options:
+          - premier_lancement
+          - chaque_lancement
+        default: premier_lancement
 
 jobs:
   build:
@@ -285,16 +300,16 @@ jobs:
           P(f"OK : Ashuni Touch Mode (m__6/7/9, etat 0x{ST['6']:X}) et Ashuni Timer (m__A/B/D, etat 0x{ST['A']:X}) = interrupteurs Off/On, Off par defaut")
           PYEOF
           cat > tools/icons_berlin.py <<'PYEOF'
-          import sys, base64, io, traceback
+          import sys, math, traceback
           from pathlib import Path
           import numpy as np
-          from PIL import Image
+          from PIL import Image, ImageDraw
           import UnityPy
 
-          # usage : icons_berlin.py <Data> <gear.b64> <rapport.txt> <avant_apres.png>
+          # usage : icons_berlin.py <Data> <rapport.txt> <avant_apres.png>   (la roue dentee est DESSINEE ici, couleur = celle du globe d'origine)
           # Remplace les deux globes (Ashuni Touch Mode = globe, Ashuni Timer = globe + bulle) par la roue dentee dans HighResAtlas
           # (resources.assets, 2048x1024). Rectangles deduits : verifies (pixels visibles) avant d'ecrire. TOUTE erreur est ecrite dans le rapport.
-          data, gearb64, rep, ba = Path(sys.argv[1]), sys.argv[2], sys.argv[3], sys.argv[4]
+          data, rep, ba = Path(sys.argv[1]), sys.argv[2], sys.argv[3]
           LOG = []
           def P(*a):
               s = " ".join(str(x) for x in a); print(s); LOG.append(s)
@@ -317,10 +332,21 @@ jobs:
               return out
           def fail(msg):
               P("ECART :", msg); save(); sys.exit(1)
+          def make_gear(color, S=64):
+              K = 8; N = S * K; c = N / 2
+              m = Image.new("L", (N, N), 0); d = ImageDraw.Draw(m)
+              R, Rt, hole, tw = 0.33 * N, 0.47 * N, 0.14 * N, 0.115 * N
+              d.ellipse((c - R, c - R, c + R, c + R), fill=255)
+              for i in range(8):
+                  a = math.radians(i * 45); ca, sa = math.cos(a), math.sin(a)
+                  pts = [(R * 0.8, -tw), (Rt, -tw * 0.62), (Rt, tw * 0.62), (R * 0.8, tw)]
+                  d.polygon([(c + x * ca - y * sa, c + x * sa + y * ca) for x, y in pts], fill=255)
+              d.ellipse((c - hole, c - hole, c + hole, c + hole), fill=0)
+              m = m.resize((S, S), Image.LANCZOS)
+              g = Image.new("RGBA", (S, S), tuple(color) + (0,)); g.putalpha(m)
+              return g
 
           def main():
-              gear = Image.open(io.BytesIO(base64.b64decode(open(gearb64).read()))).convert("RGBA")
-              P("roue dentee :", gear.size)
               p = data / "resources.assets"
               if not p.exists(): fail(f"{p} introuvable (contenu de Data : {sorted(x.name for x in data.glob('*'))[:20]})")
               env = UnityPy.load(str(p))
@@ -338,6 +364,9 @@ jobs:
               P("HighResAtlas : path_id", obj.path_id, "format", getattr(d, "m_TextureFormat", "?"), "mips", getattr(d, "m_MipCount", "?"))
               img = d.image.convert("RGBA")
               al = np.array(img)[..., 3]
+              r0 = RECTS[0]; arr = np.array(img)[r0["y"]:r0["y"] + r0["h"], r0["x"]:r0["x"] + r0["w"]]; mk = arr[..., 3] > 200
+              color = tuple(int(np.median(arr[..., i][mk])) for i in range(3)) if int(mk.sum()) > 50 else (255, 255, 255)
+              gear = make_gear(color); P("roue dentee dessinee, couleur", color)
               bad = []
               for r in RECTS:
                   n = int((al[r["y"]:r["y"] + r["h"], r["x"]:r["x"] + r["w"]] > 10).sum())
@@ -376,9 +405,6 @@ jobs:
               raise
           except BaseException:
               P("ECART : exception", traceback.format_exc()[-1500:]); save(); sys.exit(1)
-          PYEOF
-          cat > tools/berlin_gear.b64 <<'PYEOF'
-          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
           PYEOF
           cat > tools/latrik_chrono.mm <<'PYEOF'
           #import <UIKit/UIKit.h>
@@ -1582,13 +1608,13 @@ jobs:
           print("resources.assets ecrit :", len(data), "octets,", n, "remplacement(s)")
           PYEOF
           cat > tools/routes_berlin.py <<'PYEOF'
-          # Copie des routes du build web (.unityweb) vers les fichiers Unity a plat de Berlin (Data/)
+          # Copie des routes du build web (.unityweb) vers les fichiers Unity a plat de Berlin (Data/)   [v2 : version m du workflow]
           # usage : routes_berlin.py <Data> <fichier.unityweb> <noms separes par des virgules> <rapport>
-          # Le build web n'a PAS de typetree pour les scripts (read_typetree echoue) : on copie donc les OCTETS BRUTS de chaque MonoBehaviour.
+          # Le build web n'a PAS de typetree pour les scripts : on copie les OCTETS BRUTS de chaque MonoBehaviour.
           #   - en-tete (m_GameObject, m_Script) = ceux de Berlin ;
           #   - dans le corps, chaque PPtr (fileID 0 + pathID connu du web) est remappe vers l'objet Berlin de meme nom de GameObject
-          #     (et de meme rang de MonoBehaviour sur ce GameObject) ; sans correspondance : mis a 0.
-          # Hypothese : les classes de route ont la meme structure dans le web et dans Berlin 1.92.0.
+          #     (et de meme rang de MonoBehaviour sur ce GameObject) ; sans correspondance : on GARDE la valeur d'origine de Berlin.
+          #   - si la taille de l'objet web != taille Berlin (structure differente) : l'objet est IGNORE (Berlin garde sa route d'origine).
           import sys, os, re, gzip, struct, traceback
           from pathlib import Path
           data, web, names, rep = Path(sys.argv[1]), sys.argv[2], [n.strip() for n in sys.argv[3].split(",") if n.strip()], Path(sys.argv[4])
@@ -1619,14 +1645,6 @@ jobs:
               assert wenv is not None, "aucun fichier Unity lisible dans le .unityweb"
               wobjs = list(wenv.objects)
               P("web :", len(wobjs), "objets")
-              def ver(f): return str(getattr(f, "unity_version", "") or "")
-              wv = ver(list(wenv.files.values())[0]) if wenv.files else ""
-              gg = (data / "globalgamemanagers").read_bytes()[:96]
-              m = re.search(rb"\d+\.\d+\.\d+[a-z]\d+", gg); bv = m.group(0).decode() if m else "?"
-              P("version Unity web :", wv, "| Berlin :", bv)
-              mm = lambda v: ".".join(v.split(".")[:2])
-              if wv and bv != "?" and mm(wv) != mm(bv):
-                  P("ARRET : versions Unity differentes (copie impossible sans casser les routes)"); fin(2)
               def rstr(b, o):
                   n = struct.unpack_from("<i", b, o)[0]; s = b[o + 4:o + 4 + n].decode("utf-8", "replace"); return s, o + 4 + n + (4 - n % 4) % 4
               def go_info(b):
@@ -1647,26 +1665,36 @@ jobs:
                   return out
               wanted = {n.lower(): n for n in names}
               P("routes demandees :", ", ".join(names))
-              cand = sorted(n for n in wgo if "route" in n and n not in wanted)
-              P("autres noms contenant 'route' dans le web (", len(cand), ") :", ", ".join(cand[:60]))
-              # cle de chaque objet web : (nom du GameObject en minuscules, rang du MonoBehaviour ; -1 = le GameObject lui-meme)
               wkey = {}
               for k_, (go_, comps_) in wgo.items():
                   wkey[go_.path_id] = (k_, -1)
                   for i_, mb_ in enumerate(mbs_of(wby, comps_)): wkey[mb_.path_id] = (k_, i_)
-              done = set(); total = 0
+              def wname(o):
+                  try: return o.peek_name() or ""
+                  except Exception: return ""
+              WL = ("Material", "Texture2D", "Sprite", "Mesh", "AudioClip", "TextAsset", "Shader", "AnimationClip", "PhysicMaterial", "Font")
+              wcnt = {}; wnamed = {}
+              for o_ in wobjs:
+                  if o_.type.name in WL:
+                      nm_ = wname(o_)
+                      if nm_: k2 = (o_.type.name, nm_); wcnt[k2] = wcnt.get(k2, 0) + 1; wnamed[o_.path_id] = k2
+              done = set(); skipped = {}; total = 0; allnames = set()
               files = [p for p in sorted(data.iterdir()) if p.is_file() and (re.fullmatch(r"level\d+", p.name) or re.fullmatch(r"sharedassets\d+\.assets", p.name) or p.name in ("resources.assets", "globalgamemanagers", "globalgamemanagers.assets"))]
               for p in files:
-                  try:
-                      benv = UnityPy.load(str(p))
+                  try: benv = UnityPy.load(str(p))
                   except Exception as ex:
                       P("illisible", p.name, repr(ex)[:100]); continue
                   bobjs = list(benv.objects); bby = {o.path_id: o for o in bobjs}
                   bgo = {}
                   for o in bobjs:
                       if o.type.name == "GameObject":
-                          try: n, comps = go_info(o.get_raw_data()); bgo.setdefault(n.lower(), (o, comps))
+                          try: n, comps = go_info(o.get_raw_data()); bgo.setdefault(n.lower(), (o, comps)); allnames.add(n)
                           except Exception: pass
+                  bnamed = {}; bcnt = {}
+                  for o in bobjs:
+                      if o.type.name in WL:
+                          nm_ = wname(o)
+                          if nm_: k2 = (o.type.name, nm_); bcnt[k2] = bcnt.get(k2, 0) + 1; bnamed[k2] = o.path_id
                   bkey = {}
                   for k_, (go_, comps_) in bgo.items():
                       bkey[(k_, -1)] = go_.path_id
@@ -1677,38 +1705,78 @@ jobs:
                       bo, bcomps = bgo[key]; wo, wcomps = wgo[key]
                       bm, wm = mbs_of(bby, bcomps), mbs_of(wby, wcomps)
                       if len(bm) != len(wm):
-                          P(f"  {orig} ({p.name}) : {len(bm)} MonoBehaviour Berlin / {len(wm)} web -> ignore"); continue
-                      newdata = []; unres = 0; remap_n = 0
+                          skipped[orig] = f"{len(bm)} MonoBehaviour Berlin / {len(wm)} web"; P(f"  {orig} ({p.name}) : {skipped[orig]} -> IGNORE"); continue
+                      newdata = []; ok = True; stats = [0, 0, 0, 0]   # remappes, gardes Berlin, ext remappes, ext gardes
                       for b_, w_ in zip(bm, wm):
-                          rb = bytearray(w_.get_raw_data()); braw = b_.get_raw_data()
-                          rb[0:12] = struct.pack("<iq", 0, bo.path_id)       # m_GameObject de Berlin
-                          rb[16:28] = braw[16:28]                            # m_Script de Berlin
+                          rb = bytearray(w_.get_raw_data()); braw = bytes(b_.get_raw_data())
+                          same = len(braw) == len(rb)
+                          P(f"    {orig} : taille Berlin {len(braw)} / web {len(rb)}" + ("" if same else "  <-- STRUCTURE DIFFERENTE"))
+                          if not same:
+                              ok = False; skipped[orig] = f"taille {len(braw)} (Berlin) != {len(rb)} (web)"; break
+                          rb[0:12] = struct.pack("<iq", 0, bo.path_id)
+                          rb[16:28] = braw[16:28]
                           n_ = struct.unpack_from("<i", rb, 28)[0]
-                          i = 32 + n_ + (4 - n_ % 4) % 4                     # debut des champs (apres m_Name)
+                          i = 32 + n_ + (4 - n_ % 4) % 4
                           while i + 12 <= len(rb):
                               f, pid = struct.unpack_from("<iq", rb, i)
                               if f == 0 and pid > 0 and pid in wkey:
                                   nid = bkey.get(wkey[pid])
-                                  struct.pack_into("<iq", rb, i, 0, nid or 0)
-                                  if nid: remap_n += 1
-                                  else: unres += 1
+                                  if nid: struct.pack_into("<iq", rb, i, 0, nid); stats[0] += 1
+                                  else: rb[i:i + 12] = braw[i:i + 12]; stats[1] += 1
+                                  i += 12
+                              elif f == 0 and pid > 0 and pid in wnamed:
+                                  k2 = wnamed[pid]
+                                  nid = bnamed.get(k2) if wcnt.get(k2) == 1 and bcnt.get(k2) == 1 else None
+                                  if nid: struct.pack_into("<iq", rb, i, 0, nid); stats[2] += 1
+                                  else: rb[i:i + 12] = braw[i:i + 12]; stats[3] += 1
                                   i += 12
                               else:
                                   i += 4
                           newdata.append(bytes(rb))
+                      if not ok: P(f"  {orig} ({p.name}) : IGNORE ({skipped[orig]})"); continue
                       for b_, d_ in zip(bm, newdata): b_.set_raw_data(d_)
                       changed += len(bm); done.add(key); total += len(bm)
-                      P(f"  OK {orig} ({p.name}) : {len(bm)} composant(s) copie(s) en brut, PPtr remappes : {remap_n}, sans correspondance (mis a 0) : {unres}")
+                      P(f"  OK {orig} ({p.name}) : {len(bm)} composant(s) ; PPtr remappes {stats[0]}, gardes Berlin {stats[1]} ; autres types remappes {stats[2]}, gardes Berlin {stats[3]}")
                   if changed:
                       out = benv.file.save(); p.write_bytes(out); P(p.name, "ecrit :", len(out), "octets")
               miss = [wanted[k] for k in wanted if k not in done]
               P("copiees :", len(done), "/", len(wanted), "| non copiees :", ", ".join(miss) if miss else "aucune")
+              for m_ in miss:
+                  if m_ in skipped: P(f"  {m_} : {skipped[m_]}")
+                  else:
+                      toks = [t for t in re.split(r"[_\W]+", m_.lower()) if len(t) > 3]
+                      near = sorted(n for n in allnames if sum(t in n.lower() for t in toks) >= max(2, len(toks) - 1))[:12]
+                      P(f"  {m_} : introuvable (dans Berlin et/ou web). Noms Berlin proches :", ", ".join(near) or "aucun")
               fin(0 if done else 2)
           except SystemExit:
               raise
           except Exception:
               P("ERREUR :", traceback.format_exc()[-1500:]); fin(1)
           PYEOF
+          cat > tools/berlin_save.mm <<'OEOF'
+          #import <Foundation/Foundation.h>
+          #include "save_cfg.h"
+          // Save par defaut : <app>/Save (cloud, local) remplace Documents/Save au lancement (constructeur : avant que le jeu lise sa save).
+          // SAVE_ONCE = 1 : une seule fois par build (marqueur Documents/.latrik_save_<SAVE_TAG>) ; 0 : a chaque lancement.
+          __attribute__((constructor)) static void berlin_save_init(void) {
+              @try {
+                  NSFileManager *fm = [NSFileManager defaultManager];
+                  NSString *src = [[[NSBundle mainBundle] bundlePath] stringByAppendingPathComponent:@"Save"];
+                  BOOL isDir = NO;
+                  if (![fm fileExistsAtPath:src isDirectory:&isDir] || !isDir) return;
+                  NSString *docs = [NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES) firstObject];
+                  if (!docs) return;
+                  NSString *marker = [docs stringByAppendingPathComponent:[@".latrik_save_" stringByAppendingString:@SAVE_TAG]];
+          #if SAVE_ONCE
+                  if ([fm fileExistsAtPath:marker]) return;
+          #endif
+                  [fm createDirectoryAtPath:docs withIntermediateDirectories:YES attributes:nil error:nil];
+                  NSString *dst = [docs stringByAppendingPathComponent:@"Save"];
+                  [fm removeItemAtPath:dst error:nil];
+                  if ([fm copyItemAtPath:src toPath:dst error:nil]) [@"1" writeToFile:marker atomically:YES encoding:NSUTF8StringEncoding error:nil];
+              } @catch (id e) {}
+          }
+          OEOF
           cat > tools/edit_texts.py <<'PYEOF'
           # Remplace 4 textes de en-US_locale (TextAsset de resources.assets) sans toucher aux cles LANGUAGE_SELECTION_*
           import sys, re, json, UnityPy
@@ -1974,14 +2042,14 @@ jobs:
           fi
           python tools/routes_berlin.py "$APP/Data" work/routes.unityweb "DefaultRoute,routechunk_default_short_train_tops_moving_combined,route_section_group_default_expert,route_section_group_default_special,routeSection_default_bonus_short,routeChunk_default_bonus_long,routeChunk_default_short_1_track,routeChunk_default_bonus_short,routeSection_default_short_track" out/routes_report.txt > out/routes_log.txt 2>&1
           RC=$?
-          { echo "## ROUTES (code $RC)"; echo '```'; tail -25 out/routes_report.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          { echo "## ROUTES (code $RC)"; echo '```'; tail -40 out/routes_report.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
           exit 0
 
       - name: Icones Parametres (etape B)
         if: ${{ inputs.icones }}
         run: |
           set +e
-          python tools/icons_berlin.py "$APP/Data" tools/berlin_gear.b64 out/icones_report.txt out/icones_avant_apres.png 2> out/icones_stderr.txt
+          python tools/icons_berlin.py "$APP/Data" out/icones_report.txt out/icones_avant_apres.png 2> out/icones_stderr.txt
           RC=$?
           [ -s out/icones_report.txt ] || cp out/icones_stderr.txt out/icones_report.txt
           cat out/icones_report.txt
@@ -1999,17 +2067,24 @@ jobs:
           { echo "## SPLASH UNITY (code $RC)"; echo '```'; tail -25 out/unity_splash_report.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
           exit 0
 
-      - name: Framework Berlin - chrono + New Touch + Word Hunt (etape D)
-        if: ${{ inputs.chrono || inputs.wordhunt }}
+      - name: Framework Berlin - chrono + New Touch + Word Hunt + Save (etape D)
+        if: ${{ inputs.chrono || inputs.wordhunt || inputs.save }}
+        env:
+          SAVE_ON: ${{ inputs.save && '1' || '0' }}
+          SAVE_MODE: ${{ inputs.save_mode }}
         run: |
           set +e
           EXE="$APP/subwaysurfers"
           NT_D=0; [ "$(cat out/nt_mode.txt 2>/dev/null)" = "D" ] && NT_D=1
-          if [ -z "$TIMER_STATE" ] && [ "$NT_D" != "1" ] && [ "$WH_OK" != "1" ]; then
-            echo "## FRAMEWORK BERLIN : NON AJOUTE (ni Timer ni New Touch dylib a installer)" >> "$GITHUB_STEP_SUMMARY"; exit 0
+          SAVE_USE=0
+          if [ "$SAVE_ON" = "1" ]; then if [ -d Save ]; then SAVE_USE=1; else echo "## SAVE : dossier Save absent a la racine du depot (rien copie)" >> "$GITHUB_STEP_SUMMARY"; fi; fi
+          if [ -z "$TIMER_STATE" ] && [ "$NT_D" != "1" ] && [ "$WH_OK" != "1" ] && [ "$SAVE_USE" != "1" ]; then
+            echo "## FRAMEWORK BERLIN : NON AJOUTE (rien a installer dans la dylib)" >> "$GITHUB_STEP_SUMMARY"; exit 0
           fi
           python tools/cfg_berlin.py out/dump cfg.h out/chrono_cfg_report.txt "${TIMER_STATE:-0}" | tee out/chrono_cfg_stdout.txt
           [ "$NT_D" = "1" ] && cp out/nt_cfg.h cfg_nt.h || echo "" > cfg_nt.h
+          SO=1; [ "$SAVE_MODE" = "chaque_lancement" ] && SO=0
+          printf '#define SAVE_ONCE %s\n#define SAVE_TAG "%s"\n' "$SO" "$GITHUB_RUN_ID" > save_cfg.h
           sudo apt-get update -qq && sudo apt-get install -y -qq clang lld llvm > out/chrono_apt.txt 2>&1
           git clone --depth 1 --filter=blob:none --sparse https://github.com/theos/sdks.git sdks > out/chrono_sdk.txt 2>&1
           SDKN=iPhoneOS14.5.sdk
@@ -2020,6 +2095,7 @@ jobs:
           CC="clang++ -target arm64-apple-ios12.0 -isysroot $SDK -fuse-ld=lld -std=gnu++17 -dynamiclib -fobjc-arc -fexceptions -fcxx-exceptions -fvisibility=hidden -Wno-everything -I. -install_name @rpath/${FW_NAME}.framework/${FW_NAME}"
           SRC="tools/latrik_chrono.mm tools/rt_stub.mm"; [ "$NT_D" = "1" ] && SRC="$SRC tools/berlin_nt.mm"
           [ "$WH_OK" = "1" ] && SRC="$SRC tools/berlin_wh.mm"
+          [ "$SAVE_USE" = "1" ] && SRC="$SRC tools/berlin_save.mm"
           if $CC -framework Foundation -framework QuartzCore -framework UIKit -framework CoreText -framework CoreGraphics -o "$FW_NAME" $SRC > out/chrono_hud_compile.txt 2>&1; then
             echo "compilation OK"
           else
@@ -2051,7 +2127,7 @@ jobs:
           fi
           rm -f out/exe_avant_dylib.bak; chmod 755 "$EXE"
           python tools/add_dylib.py --list "$EXE" | grep -i "$FW_NAME" >> out/chrono_inject.txt
-          { echo "## FRAMEWORK BERLIN : INCLUS (Berlin.framework)"; echo "- Chrono : $(grep -q 'HAVE_CHRONO 1' cfg.h && echo 'oui (etat = octet 0x2697F16, interrupteur Ashuni Timer)' || echo 'non')"; echo "- New Touch dans la dylib (MODE D) : $([ "$NT_D" = "1" ] && echo oui || echo non)"; echo "- Word Hunt dans la dylib : $([ "$WH_OK" = "1" ] && echo oui || echo non)"; } >> "$GITHUB_STEP_SUMMARY"
+          { echo "## FRAMEWORK BERLIN : INCLUS (Berlin.framework)"; echo "- Chrono : $(grep -q 'HAVE_CHRONO 1' cfg.h && echo 'oui (etat = octet 0x2697F16, interrupteur Ashuni Timer)' || echo 'non')"; echo "- New Touch dans la dylib (MODE D) : $([ "$NT_D" = "1" ] && echo oui || echo non)"; echo "- Word Hunt dans la dylib : $([ "$WH_OK" = "1" ] && echo oui || echo non)"; echo "- Save par defaut (Documents/Save) : $([ "$SAVE_USE" = "1" ] && echo "oui ($SAVE_MODE)" || echo non)"; } >> "$GITHUB_STEP_SUMMARY"
           exit 0
 
       - name: Info.plist
@@ -2061,6 +2137,8 @@ jobs:
         run: python tools/patch_plist.py "$APP/Info.plist" "$APP_NAME" "$BUNDLE_ID"
 
       - name: Structure finale et IPA
+        env:
+          SAVE_ON: ${{ inputs.save && '1' || '0' }}
         run: |
           set -e
           OUT=work/final/Payload/ProductName.app
@@ -2069,6 +2147,7 @@ jobs:
           cp -r "$APP/Data" "$OUT/Data"
           [ -d "$APP/Frameworks" ] && cp -r "$APP/Frameworks" "$OUT/Frameworks"
           [ -f "$APP/LatrikTitanOne.ttf" ] && cp "$APP/LatrikTitanOne.ttf" "$OUT/"
+          [ "$SAVE_ON" = "1" ] && [ -d Save ] && cp -r Save "$OUT/Save"
           # data.unity3d regroupe 10 fichiers, les originaux sont supprimes (les .resource restent a plat)
           set +e
           python tools/pack_data.py "$OUT/Data" "$OUT/subwaysurfers" out/pack_data_report.txt
@@ -2096,6 +2175,7 @@ jobs:
             out/wordhunt_report.txt
             out/footer_report.txt
             out/routes_report.txt
+            out/routes_log.txt
             out/pack_data_report.txt
 
       - name: Lien GoFile
