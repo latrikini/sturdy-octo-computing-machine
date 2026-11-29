@@ -1,4 +1,4 @@
-name: Subway Surfers 2 2014 - APK to Unity iOS to IPA (GoFile)
+name: Subway Surfers 2014 - APK to Unity iOS to IPA (GoFile)
 
 on:
   workflow_dispatch:
@@ -1306,6 +1306,36 @@ jobs:
               with open(p, "w", encoding="utf-8") as f:
                   f.write(s2)
               print(p, ":", n, "remplacement(s) (DummyNotifications hors Android)")
+          PY
+
+      # ----------------------------------------------------------
+      # CORRECTIFS SUPPLEMENTAIRES (v1.105.0)
+      # ----------------------------------------------------------
+
+      - name: Correctif XRDevice.model (CS0117)
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          python3 - <<'PY'
+          import glob, re
+
+          root = "src/ExportedProject/Assets"
+          pat = re.compile(r'(?:UnityEngine\.XR\.)?\bXRDevice\.model\b')
+
+          n = 0
+          for p in glob.glob(root + "/**/*.cs", recursive=True):
+              try:
+                  s = open(p, encoding="utf-8-sig", errors="ignore").read()
+              except Exception:
+                  continue
+              s2 = pat.sub('""', s)
+              if s2 != s:
+                  with open(p, "w", encoding="utf-8") as f:
+                      f.write(s2)
+                  n += 1
+                  print("Corrigé :", p)
+          print("Fichiers corrigés (XRDevice.model) :", n)
           PY
 
       # ----------------------------------------------------------
