@@ -33,6 +33,11 @@ on:
         required: false
         default: "SubwayClone"
         type: string
+      scenes:
+        description: "Scènes à inclure, séparées par des virgules (vide = Build Settings du projet)"
+        required: false
+        default: ""
+        type: string
 
 permissions:
   contents: read
@@ -58,6 +63,7 @@ jobs:
       INPUT_UNITY_VERSION: ${{ inputs.unity_version }}
       IMAGE_SUFFIX: ${{ inputs.image_suffix }}
       BUNDLE_ID: ${{ inputs.bundle_id }}
+      SCENES: ${{ inputs.scenes }}
 
     steps:
       - name: Cloner le projet
@@ -126,10 +132,17 @@ jobs:
               {
                   try
                   {
-                      string[] scenes = EditorBuildSettings.scenes
-                          .Where(s => s.enabled)
-                          .Select(s => s.path)
+                      string[] scenes = Env("SCENES", "")
+                          .Split(new[] { ',' }, StringSplitOptions.RemoveEmptyEntries)
+                          .Select(s => s.Trim())
+                          .Where(s => s.Length > 0)
                           .ToArray();
+
+                      if (scenes.Length == 0)
+                          scenes = EditorBuildSettings.scenes
+                              .Where(s => s.enabled)
+                              .Select(s => s.path)
+                              .ToArray();
 
                       if (scenes.Length == 0)
                       {
@@ -167,7 +180,13 @@ jobs:
                       };
 
                       BuildReport report = BuildPipeline.BuildPlayer(options);
-                      Debug.Log("CIBUILD: résultat = " + report.summary.result);
+                      Debug.Log("CIBUILD: résultat = " + report.summary.result
+                          + ", erreurs = " + report.summary.totalErrors
+                          + ", avertissements = " + report.summary.totalWarnings);
+                      foreach (BuildStep step in report.steps)
+                          foreach (BuildStepMessage m in step.messages)
+                              if (m.type == LogType.Error || m.type == LogType.Exception || m.type == LogType.Assert)
+                                  Debug.Log("CIBUILD-ERR: [" + step.name + "] " + m.content);
                       EditorApplication.Exit(report.summary.result == BuildResult.Succeeded ? 0 : 1);
                   }
                   catch (Exception e)
@@ -201,6 +220,7 @@ jobs:
             -e UNITY_EMAIL \
             -e UNITY_PASSWORD \
             -e BUNDLE_ID \
+            -e SCENES \
             -e OUT_DIR=/xcode-out \
             -v "$PROJECT_DIR:/project" \
             -v "$PWD/logs:/logs" \
@@ -249,9 +269,9 @@ jobs:
 
           if [ "$UNITY_EXIT" != "0" ]; then
             echo "=== Erreurs ==="
-            grep -E 'error CS[0-9]+|CIBUILD-EXCEPTION|invalid dependencies|cannot be found|Error building Player' logs/unity_build.log | sort -u | head -n 60 || true
+            grep -nE 'error CS[0-9]+|CIBUILD-|invalid dependencies|cannot be found|Error building Player|Exception|BuildFailed|IL2CPP|Il2Cpp|Build completed with a result' logs/unity_build.log | head -n 80 || true
             echo "=== Fin du log ==="
-            tail -n 80 logs/unity_build.log || true
+            grep -vE '^[[:space:]]|ALLOC|^##utp' logs/unity_build.log | tail -n 80 || true
             echo "::error::Build Unity échoué"
             exit 1
           fi
