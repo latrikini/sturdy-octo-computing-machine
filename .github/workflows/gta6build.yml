@@ -1509,7 +1509,9 @@ jobs:
 
           def rep(m):
               ret = m.group("ret")
-              if ret in ("new", "return", "else"):
+              if ret in ("new", "return", "else", "public", "private", "internal",
+                         "protected", "static", "override", "virtual", "abstract"):
+                  # constructeur ou faux positif : on ne touche pas
                   return m.group(0)
               sig = m.group("sig")
               if ret == "void":
