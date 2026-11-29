@@ -1,4 +1,4 @@
-name: Subway Surfers 2 2014 - APK to Unity iOS to IPA (GoFile)
+name: Subway Surfers 2014 - APK to Unity iOS to IPA (GoFile)
 
 on:
   workflow_dispatch:
@@ -1336,6 +1336,36 @@ jobs:
                   n += 1
                   print("Corrigé :", p)
           print("Fichiers corrigés (XRDevice.model) :", n)
+          PY
+
+      - name: Correctif NaughtyAttributes.Editor / EnumButtonSelect (CS0234 / CS0246)
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          python3 - <<'PY'
+          import glob, re
+
+          root = "src/ExportedProject/Assets"
+          p_using = re.compile(r'^[ \t]*using\s+NaughtyAttributes\.Editor\s*;[ \t]*\r?\n', re.M)
+          p_attr = re.compile(r'^[ \t]*\[\s*EnumButtonSelect(?:Attribute)?\s*(?:\([^)]*\))?\s*\][ \t]*\r?\n', re.M)
+
+          n = 0
+          for p in glob.glob(root + "/**/*.cs", recursive=True):
+              if "/Editor/" in p.replace("\\", "/"):
+                  continue
+              try:
+                  s = open(p, encoding="utf-8-sig", errors="ignore").read()
+              except Exception:
+                  continue
+              s2 = p_using.sub("", s)
+              s2 = p_attr.sub("", s2)
+              if s2 != s:
+                  with open(p, "w", encoding="utf-8") as f:
+                      f.write(s2)
+                  n += 1
+                  print("Corrigé :", p)
+          print("Fichiers corrigés (NaughtyAttributes.Editor / EnumButtonSelect) :", n)
           PY
 
       # ----------------------------------------------------------
