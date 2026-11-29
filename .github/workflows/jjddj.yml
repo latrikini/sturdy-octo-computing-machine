@@ -1,25 +1,33 @@
-name: Build
+name: Copier Cracker2022
 
 on:
   workflow_dispatch:
-  push:
-    branches: [main]
+
+permissions:
+  contents: write
 
 jobs:
-  build:
+  copy:
     runs-on: ubuntu-latest
     steps:
-      - name: Télécharger le repo en zip
+      - name: Checkout de ton repo
+        uses: actions/checkout@v4
+
+      - name: Télécharger et unzip
         run: |
           curl -L -o repo.zip https://github.com/vtcaua2014-dev/Cracker2022/archive/refs/heads/main.zip
+          unzip -q repo.zip
+          rm repo.zip
 
-      - name: Unzip
+      - name: Copier dans ton repo
         run: |
-          unzip -q repo.zip -d extracted
-          ls extracted/Cracker2022-main
+          rsync -a --exclude='.github' Cracker2022-main/ ./
+          rm -rf Cracker2022-main
 
-      - name: Sauvegarder le résultat
-        uses: actions/upload-artifact@v4
-        with:
-          name: Cracker2022
-          path: extracted/
+      - name: Commit et push
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git commit -m "Import Cracker2022" || echo "Rien à commit"
+          git push
