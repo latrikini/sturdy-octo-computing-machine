@@ -221,7 +221,7 @@ jobs:
             -e UNITY_PASSWORD \
             -e BUNDLE_ID \
             -e SCENES \
-            -e OUT_DIR=/xcode-out \
+            -e OUT_DIR=/xcode-out/ios \
             -v "$PROJECT_DIR:/project" \
             -v "$PWD/logs:/logs" \
             -v "$PWD/xcode-out:/xcode-out" \
@@ -276,9 +276,9 @@ jobs:
             exit 1
           fi
 
-          [ -f xcode-out/Unity-iPhone.xcodeproj/project.pbxproj ] || {
+          [ -f xcode-out/ios/Unity-iPhone.xcodeproj/project.pbxproj ] || {
             echo "::error::Projet Xcode absent"
-            ls -la xcode-out || true
+            ls -laR xcode-out | head -n 40 || true
             exit 1
           }
 
@@ -294,7 +294,7 @@ jobs:
 
       - name: Créer archive Xcode
         run: |
-          cd xcode-out
+          cd xcode-out/ios
           zip -qr "$GITHUB_WORKSPACE/xcode_project.zip" .
           ls -lh "$GITHUB_WORKSPACE/xcode_project.zip"
 
