@@ -18,6 +18,11 @@ on:
         required: false
         default: ""
         type: string
+      ipa_url:
+        description: "Optionnel : lien de l'IPA d'origine (même version que l'APK). Lance seulement une inspection (version, structure, bundles)."
+        required: false
+        default: "https://archive.org/download/sybo-subway-surf-ios/118%20Subway%20Surfers%202014%201.105.0%20%28831705666%29.ipa"
+        type: string
       debug_overlay:
         description: "Activer l'overlay de diagnostic dans le jeu"
         type: boolean
@@ -2386,6 +2391,139 @@ jobs:
         with:
           name: ipa-and-logs
           path: out/
+          retention-days: 5
+
+
+  # ============================================================
+  # JOB : INSPECTION DE L'IPA D'ORIGINE (liste des fichiers, version)
+  # ============================================================
+
+  ipa-inspect:
+    name: Inspecter l'IPA d'origine
+    if: ${{ inputs.ipa_url != '' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    env:
+      IPA_URL: ${{ inputs.ipa_url }}
+
+    steps:
+      - name: Télécharger et vérifier l'IPA
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          sudo apt-get install -y -qq aria2 >/dev/null 2>&1 || true
+
+          if command -v aria2c >/dev/null 2>&1; then
+            aria2c -x 8 -s 8 -k 4M \
+              --max-tries=5 --retry-wait=3 \
+              --connect-timeout=30 --timeout=60 \
+              --summary-interval=15 --console-log-level=warn \
+              --user-agent="Mozilla/5.0" \
+              -o original.ipa "$IPA_URL" ||
+            curl -fL --retry 5 --retry-all-errors \
+              --connect-timeout 30 --speed-limit 20000 --speed-time 60 \
+              -A "Mozilla/5.0" -o original.ipa "$IPA_URL"
+          else
+            curl -fL --retry 5 --retry-all-errors \
+              --connect-timeout 30 --speed-limit 20000 --speed-time 60 \
+              -A "Mozilla/5.0" -o original.ipa "$IPA_URL"
+          fi
+
+          ls -lh original.ipa
+
+          unzip -tq original.ipa >/dev/null || {
+            echo "::error::Le fichier téléchargé n'est pas un IPA/ZIP valide"
+            head -c 300 original.ipa
+            exit 1
+          }
+
+          unzip -l original.ipa | grep -q 'Payload/.*\.app/Info\.plist' || {
+            echo "::error::Pas de Payload/*.app/Info.plist : ce n'est pas un IPA"
+            exit 1
+          }
+
+      - name: Rapport (version, structure, bundles)
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p ipa-report
+
+          unzip -l original.ipa > ipa-report/ipa_full_list.txt
+
+          python3 - <<'PY'
+          import collections, plistlib, re, zipfile
+
+          z = zipfile.ZipFile("original.ipa")
+          infos = [i for i in z.infolist() if not i.is_dir()]
+          out = []
+
+          plists = [i.filename for i in infos if re.fullmatch(r"Payload/[^/]+\.app/Info\.plist", i.filename)]
+          app = plists[0].rsplit("/", 1)[0]
+          out.append("APP : " + app)
+
+          pl = plistlib.loads(z.read(plists[0]))
+          for k in ("CFBundleIdentifier", "CFBundleShortVersionString", "CFBundleVersion",
+                    "MinimumOSVersion", "DTPlatformVersion"):
+              out.append(f"{k} = {pl.get(k)}")
+
+          sinf = [i.filename for i in infos if "/SC_Info/" in i.filename]
+          out.append("SC_Info (FairPlay) : " + (", ".join(sinf) if sinf else "absent"))
+
+          out.append("")
+          out.append("=== Dossiers de premier niveau de l'app (nb fichiers, octets) ===")
+          top = collections.defaultdict(lambda: [0, 0])
+          for i in infos:
+              rel = i.filename[len(app) + 1:]
+              key = rel.split("/")[0] + ("/" if "/" in rel else "")
+              top[key][0] += 1
+              top[key][1] += i.file_size
+          for k, (n, s) in sorted(top.items(), key=lambda kv: -kv[1][1]):
+              out.append(f"{s:>12} {n:>6}  {k}")
+
+          out.append("")
+          out.append("=== Extensions (nb, octets) ===")
+          ext = collections.defaultdict(lambda: [0, 0])
+          for i in infos:
+              e = i.filename.rsplit(".", 1)[-1].lower() if "." in i.filename.rsplit("/", 1)[-1] else "(aucune)"
+              ext[e][0] += 1
+              ext[e][1] += i.file_size
+          for k, (n, s) in sorted(ext.items(), key=lambda kv: -kv[1][1])[:25]:
+              out.append(f"{s:>12} {n:>6}  .{k}")
+
+          out.append("")
+          out.append("=== Fichiers .bytes / .unity3d / contenant 'bundle' (50 premiers) ===")
+          hits = [i for i in infos
+                  if i.filename.lower().endswith((".bytes", ".unity3d", ".assetbundle"))
+                  or "bundle" in i.filename.lower()]
+          out.append(f"total : {len(hits)}")
+          for i in sorted(hits, key=lambda i: -i.file_size)[:50]:
+              out.append(f"{i.file_size:>12} {i.filename[len(app) + 1:]}")
+
+          out.append("")
+          out.append("=== 60 plus gros fichiers ===")
+          for i in sorted(infos, key=lambda i: -i.file_size)[:60]:
+              out.append(f"{i.file_size:>12} {i.filename[len(app) + 1:]}")
+
+          open("ipa-report/ipa_report.txt", "w", encoding="utf-8").write("\n".join(out) + "\n")
+          print("\n".join(out))
+          PY
+
+          {
+            echo "## IPA d'origine"
+            echo '```'
+            head -c 60000 ipa-report/ipa_report.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload rapport IPA
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ipa-inspect
+          path: ipa-report/
+          if-no-files-found: warn
           retention-days: 5
 
 
