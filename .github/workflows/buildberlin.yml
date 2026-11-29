@@ -1,4 +1,4 @@
-name: Ashuni Berlin etapes A, B et C (m)
+name: Ashuni Berlin etapes A, B et C (n)
 
 # ETAPE A : base Berlin 1.92.0 -> "Ashuni Berlin" (com.ashuni.lol)
 # Fichier a mettre dans .github/workflows/ashuni_berlin_a.yml (depot prive).
@@ -15,6 +15,7 @@ name: Ashuni Berlin etapes A, B et C (m)
 #             + Save : le dossier Save/ du depot (cloud, local) remplace Documents/Save au lancement (dylib).
 # Version m : routes v2 = objet ignore si la structure web != Berlin (au lieu d'ecrire des octets decales),
 #             PPtr sans correspondance = valeur d'origine de Berlin gardee (au lieu de 0), rapport detaille + routes_log.txt dans l'artifact.
+# Version n : routes = on ne copie plus les "track" (routeChunk_default_short_1_track, routeSection_default_short_track).
 # Pas encore : v1.92.0 -> v1 (affichage), High Score, retrait des autres lignes Settings.
 # Le zip sortant n'est pas signe : signe-le avec Esign comme d'habitude.
 
@@ -2040,7 +2041,7 @@ jobs:
           if [ $? -ne 0 ]; then
             { echo "## ROUTES : TELECHARGEMENT ECHOUE (routes inchangees)"; echo '```'; tail -5 out/routes_dl.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"; cp out/routes_dl.txt out/routes_report.txt; exit 0
           fi
-          python tools/routes_berlin.py "$APP/Data" work/routes.unityweb "DefaultRoute,routechunk_default_short_train_tops_moving_combined,route_section_group_default_expert,route_section_group_default_special,routeSection_default_bonus_short,routeChunk_default_bonus_long,routeChunk_default_short_1_track,routeChunk_default_bonus_short,routeSection_default_short_track" out/routes_report.txt > out/routes_log.txt 2>&1
+          python tools/routes_berlin.py "$APP/Data" work/routes.unityweb "DefaultRoute,routechunk_default_short_train_tops_moving_combined,route_section_group_default_expert,route_section_group_default_special,routeSection_default_bonus_short,routeChunk_default_bonus_long,routeChunk_default_bonus_short" out/routes_report.txt > out/routes_log.txt 2>&1
           RC=$?
           { echo "## ROUTES (code $RC)"; echo '```'; tail -40 out/routes_report.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
           exit 0
