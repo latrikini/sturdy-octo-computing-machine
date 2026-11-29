@@ -1,4 +1,4 @@
-name: Ashuni Berlin etapes A, B et C (n)
+name: Ashuni Berlin etapes A, B et C (p)
 
 # ETAPE A : base Berlin 1.92.0 -> "Ashuni Berlin" (com.ashuni.lol)
 # Fichier a mettre dans .github/workflows/ashuni_berlin_a.yml (depot prive).
@@ -16,6 +16,10 @@ name: Ashuni Berlin etapes A, B et C (n)
 # Version m : routes v2 = objet ignore si la structure web != Berlin (au lieu d'ecrire des octets decales),
 #             PPtr sans correspondance = valeur d'origine de Berlin gardee (au lieu de 0), rapport detaille + routes_log.txt dans l'artifact.
 # Version n : routes = on ne copie plus les "track" (routeChunk_default_short_1_track, routeSection_default_short_track).
+# Version o : ecran de lancement = celui d'origine de Berlin (plus de UILaunchScreen vide + fichiers de lancement copies, input splash_origine),
+#             liste des routes en input (routes_list) pour trouver laquelle fait crasher, app_root.txt dans l'artifact.
+# Version p : routes = un PPtr n'est remappe que si Berlin a AUSSI un PPtr valide a cette position (fini les faux positifs sur des int),
+#             et chaque lien est liste dans routes_report.txt (nom web -> id Berlin).
 # Pas encore : v1.92.0 -> v1 (affichage), High Score, retrait des autres lignes Settings.
 # Le zip sortant n'est pas signe : signe-le avec Esign comme d'habitude.
 
@@ -66,6 +70,13 @@ on:
       routes_url:
         description: "Lien du .data.unityweb (routes)"
         default: "https://build-cdn.ashuni.lol/Build/releases/legacy-lite-20261103-v1/dd7fd6588e52ac912102f5fd/normal.data.unityweb"
+      routes_list:
+        description: "Routes a copier (noms separes par des virgules). En cas de crash au chargement : en retirer pour trouver la coupable"
+        default: "DefaultRoute,routechunk_default_short_train_tops_moving_combined,route_section_group_default_expert,route_section_group_default_special,routeSection_default_bonus_short,routeChunk_default_bonus_long,routeChunk_default_bonus_short"
+      splash_origine:
+        description: "Ecran de lancement d'origine de Berlin (decocher = ecran vide comme Paris/Zurich)"
+        type: boolean
+        default: true
       save:
         description: "Save par defaut : le dossier Save/ du depot (cloud, local) remplace Documents/Save au lancement"
         type: boolean
@@ -1720,16 +1731,20 @@ jobs:
                           i = 32 + n_ + (4 - n_ % 4) % 4
                           while i + 12 <= len(rb):
                               f, pid = struct.unpack_from("<iq", rb, i)
-                              if f == 0 and pid > 0 and pid in wkey:
+                              bf, bpid = struct.unpack_from("<iq", braw, i)
+                              isptr = (bf == 0 and bpid in bby)           # Berlin a un vrai PPtr ici : sinon c'est une donnee, pas un lien
+                              if isptr and f == 0 and pid > 0 and pid in wkey:
                                   nid = bkey.get(wkey[pid])
                                   if nid: struct.pack_into("<iq", rb, i, 0, nid); stats[0] += 1
                                   else: rb[i:i + 12] = braw[i:i + 12]; stats[1] += 1
+                                  P(f"      +{i} : web {wkey[pid][0]}[{wkey[pid][1]}] -> " + (f"Berlin id {nid}" if nid else f"SANS EQUIVALENT, Berlin garde id {bpid}"))
                                   i += 12
-                              elif f == 0 and pid > 0 and pid in wnamed:
+                              elif isptr and f == 0 and pid > 0 and pid in wnamed:
                                   k2 = wnamed[pid]
                                   nid = bnamed.get(k2) if wcnt.get(k2) == 1 and bcnt.get(k2) == 1 else None
                                   if nid: struct.pack_into("<iq", rb, i, 0, nid); stats[2] += 1
                                   else: rb[i:i + 12] = braw[i:i + 12]; stats[3] += 1
+                                  P(f"      +{i} : web {k2[0]}:{k2[1]} -> " + (f"Berlin id {nid}" if nid else f"SANS EQUIVALENT, Berlin garde id {bpid}"))
                                   i += 12
                               else:
                                   i += 4
@@ -1816,6 +1831,7 @@ jobs:
           cat > tools/patch_plist.py <<'PYEOF'
           import sys, plistlib
           p, name, bid = sys.argv[1], sys.argv[2], sys.argv[3]
+          keep_launch = len(sys.argv) > 4 and sys.argv[4] == "1"   # 1 = on garde l'ecran de lancement d'origine de Berlin
           pl = plistlib.load(open(p, "rb"))
           pl["CFBundleIdentifier"] = bid
           pl["CFBundleDisplayName"] = name
@@ -1823,11 +1839,14 @@ jobs:
           # la version 1.92.0 reste (le jeu plante si on la change)
           pl["CFBundleIconFiles"] = ["AppIcon60x60"]
           pl["CFBundleIcons"] = {"CFBundlePrimaryIcon": {"CFBundleIconFiles": ["AppIcon60x60"], "CFBundleIconName": "AppIcon"}}
-          for k in ("CFBundleIcons~ipad", "UILaunchImages", "UILaunchStoryboardName~iphone", "UILaunchStoryboardName~ipod",
-          "UIFileSharingEnabled"):
+          for k in ("CFBundleIcons~ipad", "UIFileSharingEnabled"):
               pl.pop(k, None)
+          if not keep_launch:
+              for k in ("UILaunchImages", "UILaunchStoryboardName", "UILaunchStoryboardName~iphone", "UILaunchStoryboardName~ipod"):
+                  pl.pop(k, None)
+              pl["UILaunchScreen"] = {}   # plein ecran natif (sans nib ni images de lancement)
+          print("ecran de lancement :", "ORIGINE de Berlin" if keep_launch else "vide", {k: pl[k] for k in pl if k.startswith("UILaunch")})
           pl["UIDeviceFamily"] = [1]
-          pl["UILaunchScreen"] = {}   # plein ecran natif (sans nib ni images de lancement)
           plistlib.dump(pl, open(p, "wb"), fmt=plistlib.FMT_BINARY)
           print("Info.plist :", pl["CFBundleIdentifier"], pl["CFBundleDisplayName"], pl["CFBundleShortVersionString"])
           PYEOF
@@ -2035,13 +2054,14 @@ jobs:
         if: ${{ inputs.routes }}
         env:
           ROUTES_URL: ${{ inputs.routes_url }}
+          ROUTES_LIST: ${{ inputs.routes_list }}
         run: |
           set +e
           python tools/dl.py "$ROUTES_URL" work/routes.unityweb > out/routes_dl.txt 2>&1
           if [ $? -ne 0 ]; then
             { echo "## ROUTES : TELECHARGEMENT ECHOUE (routes inchangees)"; echo '```'; tail -5 out/routes_dl.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"; cp out/routes_dl.txt out/routes_report.txt; exit 0
           fi
-          python tools/routes_berlin.py "$APP/Data" work/routes.unityweb "DefaultRoute,routechunk_default_short_train_tops_moving_combined,route_section_group_default_expert,route_section_group_default_special,routeSection_default_bonus_short,routeChunk_default_bonus_long,routeChunk_default_bonus_short" out/routes_report.txt > out/routes_log.txt 2>&1
+          python tools/routes_berlin.py "$APP/Data" work/routes.unityweb "$ROUTES_LIST" out/routes_report.txt > out/routes_log.txt 2>&1
           RC=$?
           { echo "## ROUTES (code $RC)"; echo '```'; tail -40 out/routes_report.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
           exit 0
@@ -2135,11 +2155,15 @@ jobs:
         env:
           APP_NAME: ${{ inputs.app_name }}
           BUNDLE_ID: ${{ inputs.bundle_id }}
-        run: python tools/patch_plist.py "$APP/Info.plist" "$APP_NAME" "$BUNDLE_ID"
+          KEEP_LAUNCH: ${{ inputs.splash_origine && '1' || '0' }}
+        run: |
+          ls -la "$APP" > out/app_root.txt
+          python tools/patch_plist.py "$APP/Info.plist" "$APP_NAME" "$BUNDLE_ID" "$KEEP_LAUNCH" | tee out/plist_report.txt
 
       - name: Structure finale et IPA
         env:
           SAVE_ON: ${{ inputs.save && '1' || '0' }}
+          KEEP_LAUNCH: ${{ inputs.splash_origine && '1' || '0' }}
         run: |
           set -e
           OUT=work/final/Payload/ProductName.app
@@ -2147,6 +2171,11 @@ jobs:
           cp "$APP/subwaysurfers" "$APP/Info.plist" "$APP/Assets.car" "$APP/AppIcon60x60@2x.png" "$OUT/"
           cp -r "$APP/Data" "$OUT/Data"
           [ -d "$APP/Frameworks" ] && cp -r "$APP/Frameworks" "$OUT/Frameworks"
+          if [ "$KEEP_LAUNCH" = "1" ]; then
+            shopt -s nullglob
+            for f in "$APP"/Default* "$APP"/LaunchImage* "$APP"/LaunchScreen* "$APP"/*.storyboardc "$APP"/*.nib; do cp -r "$f" "$OUT/"; echo "ecran de lancement copie : $(basename "$f")"; done
+            shopt -u nullglob
+          fi
           [ -f "$APP/LatrikTitanOne.ttf" ] && cp "$APP/LatrikTitanOne.ttf" "$OUT/"
           [ "$SAVE_ON" = "1" ] && [ -d Save ] && cp -r Save "$OUT/Save"
           # data.unity3d regroupe 10 fichiers, les originaux sont supprimes (les .resource restent a plat)
@@ -2178,6 +2207,8 @@ jobs:
             out/routes_report.txt
             out/routes_log.txt
             out/pack_data_report.txt
+            out/app_root.txt
+            out/plist_report.txt
 
       - name: Lien GoFile
         env:
