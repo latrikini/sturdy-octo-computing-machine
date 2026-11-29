@@ -1,0 +1,2124 @@
+name: Subway Surfers 2014 - APK to Unity iOS to IPA (GoFile)
+
+on:
+  workflow_dispatch:
+    inputs:
+      apk_url:
+        description: "Lien MediaFire / archive.org (APK ou ZIP contenant l'APK)"
+        required: true
+        default: "https://archive.org/download/sybo-subway-surf-android/086%20Subway%20Surfers%202014%201.105.0%20%281200%29.zip"
+        type: string
+      unity_version:
+        description: "Version Unity (image Docker) à essayer en premier ; sert aussi si le projet n'indique aucune version"
+        required: false
+        default: "2021.3.45f1"
+        type: string
+      reuse_export_run_id:
+        description: "Optionnel : numéro d'un run précédent (dans son URL) dont on réutilise l'export Unity. Saute le téléchargement et AssetRipper."
+        required: false
+        default: ""
+        type: string
+      debug_overlay:
+        description: "Activer l'overlay de diagnostic dans le jeu"
+        type: boolean
+        default: true
+      fix_textures:
+        description: "Forcer les réglages de texture iOS (ASTC) avant le build"
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+  actions: read
+
+env:
+  IPA_NAME: "Subway Surfers 2014 by latrik"
+
+jobs:
+
+  # ============================================================
+  # JOB 1 : TELECHARGER L'APK UNE SEULE FOIS + DETECTER LE BACKEND
+  # ============================================================
+
+  detect:
+    name: Télécharger APK + détecter backend
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    outputs:
+      backend: ${{ steps.detect.outputs.backend || steps.reuse.outputs.backend }}
+
+    env:
+      APK_URL: ${{ inputs.apk_url }}
+      REUSE_RUN: ${{ inputs.reuse_export_run_id }}
+
+    steps:
+      - name: Mode réutilisation de l'export
+        id: reuse
+        if: ${{ inputs.reuse_export_run_id != '' }}
+        run: |
+          echo "backend=mono" >> "$GITHUB_OUTPUT"
+          echo "Réutilisation de l'export du run $REUSE_RUN (APK et AssetRipper ignorés)"
+
+      - name: Télécharger et vérifier l'APK
+        if: ${{ inputs.reuse_export_run_id == '' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          if [[ "$APK_URL" == *mediafire.com* ]]; then
+            DIRECT=$(curl -fsSL -A "Mozilla/5.0" "$APK_URL" |
+              grep -oP 'https://download[0-9]*\.mediafire\.com/[^"'"'"' ]+' |
+              head -n1 || true)
+          else
+            DIRECT="$APK_URL"
+          fi
+
+          [ -n "$DIRECT" ] || {
+            echo "::error::Lien direct introuvable"
+            exit 1
+          }
+
+          echo "Téléchargement : $DIRECT"
+
+          # aria2 = plusieurs connexions en parallèle (bien plus rapide sur archive.org)
+          sudo apt-get install -y -qq aria2 >/dev/null 2>&1 || true
+
+          if command -v aria2c >/dev/null 2>&1; then
+            aria2c -x 8 -s 8 -k 4M \
+              --max-tries=5 --retry-wait=3 \
+              --connect-timeout=30 --timeout=60 \
+              --summary-interval=15 --console-log-level=warn \
+              --user-agent="Mozilla/5.0" \
+              -o download.bin "$DIRECT" ||
+            curl -fL --retry 5 --retry-all-errors \
+              --connect-timeout 30 --speed-limit 20000 --speed-time 60 \
+              -A "Mozilla/5.0" -o download.bin "$DIRECT"
+          else
+            curl -fL --retry 5 --retry-all-errors \
+              --connect-timeout 30 --speed-limit 20000 --speed-time 60 \
+              -A "Mozilla/5.0" -o download.bin "$DIRECT"
+          fi
+
+          ls -lh download.bin
+
+          unzip -tq download.bin >/dev/null || {
+            echo "::error::Le fichier téléchargé n'est pas un APK/ZIP valide (page HTML ?)"
+            head -c 300 download.bin
+            exit 1
+          }
+
+          # APK direct : il contient AndroidManifest.xml
+          if unzip -l download.bin | grep -q 'AndroidManifest\.xml'; then
+            mv download.bin game.apk
+          else
+            echo "=== Contenu de l'archive ==="
+            unzip -l download.bin | head -n 40
+
+            mkdir -p unpacked
+            unzip -o -q download.bin -d unpacked
+
+            echo "=== APK trouvés ==="
+            find unpacked -type f -iname '*.apk' -printf '%s %p\n'
+
+            APK=$(find unpacked -type f -iname '*.apk' -printf '%s %p\n' |
+              sort -rn | head -n1 | cut -d' ' -f2-)
+
+            [ -n "$APK" ] || {
+              echo "::error::Aucun APK dans l'archive"
+              exit 1
+            }
+
+            cp "$APK" game.apk
+          fi
+
+          unzip -tq game.apk >/dev/null
+          ls -lh game.apk
+
+          echo "=== Architectures natives ==="
+          unzip -l game.apk | grep -E 'lib/[^/]+/' | awk '{print $4}' |
+            cut -d/ -f2 | sort -u || true
+
+      - name: Détecter le backend (Mono / IL2CPP)
+        id: detect
+        if: ${{ inputs.reuse_export_run_id == '' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          unzip -l game.apk > apk_list.txt
+
+          HAS_IL2CPP=0
+          HAS_MONO=0
+          grep -qi 'libil2cpp\.so' apk_list.txt && HAS_IL2CPP=1 || true
+          grep -qi 'Assembly-CSharp\.dll' apk_list.txt && HAS_MONO=1 || true
+
+          if [ "$HAS_IL2CPP" = "1" ]; then
+            BACKEND="il2cpp"
+          elif [ "$HAS_MONO" = "1" ]; then
+            BACKEND="mono"
+          else
+            BACKEND="unknown"
+          fi
+
+          echo "backend=$BACKEND" >> "$GITHUB_OUTPUT"
+
+          echo "=============================="
+          echo "  BACKEND DETECTE : $BACKEND"
+          echo "=============================="
+
+          {
+            echo "## Backend détecté : **$BACKEND**"
+            echo ""
+            case "$BACKEND" in
+              mono)    echo "Le vrai code C# est présent (Assembly-CSharp.dll). Le build iOS est lancé." ;;
+              il2cpp)  echo "Code compilé en natif : seuls les noms de classes sont récupérables. Build iOS ignoré, seul le dump IL2CPP est lancé." ;;
+              *)       echo "Backend inconnu : l'APK ne contient ni Assembly-CSharp.dll ni libil2cpp.so." ;;
+            esac
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          if [ "$BACKEND" = "unknown" ]; then
+            echo "::error::Backend inconnu"
+            grep -iE 'Managed|\.dll|\.so' apk_list.txt | head -n 40 || true
+            exit 1
+          fi
+
+      - name: Extraire les DLL du jeu (lisibles avec ILSpy)
+        if: ${{ steps.detect.outputs.backend == 'mono' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          mkdir -p managed
+          unzip -o -q game.apk 'assets/bin/Data/Managed/*' -d managed || true
+
+          echo "=== DLL extraites ==="
+          find managed -name '*.dll' -printf '%f (%s bytes)\n' | sort
+
+          cd managed
+          zip -qr ../managed-dlls.zip .
+
+      - name: Upload APK (partagé avec les autres jobs)
+        if: ${{ inputs.reuse_export_run_id == '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: apk
+          path: game.apk
+          retention-days: 1
+
+      - name: Upload DLL du jeu (ouvrir avec ILSpy)
+        if: ${{ steps.detect.outputs.backend == 'mono' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: managed-dlls
+          path: managed-dlls.zip
+          retention-days: 5
+
+
+  # ============================================================
+  # JOB 2 : ASSETRIPPER (Mono uniquement)
+  # ============================================================
+
+  rip:
+    name: AssetRipper
+    needs: detect
+    if: ${{ needs.detect.outputs.backend == 'mono' && inputs.reuse_export_run_id == '' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+
+    steps:
+      - name: Préparer les dossiers
+        run: mkdir -p logs export
+
+      - name: Télécharger l'APK
+        uses: actions/download-artifact@v4
+        with:
+          name: apk
+
+      - name: Télécharger AssetRipper
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+
+          API=$(curl -fsSL \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            https://api.github.com/repos/AssetRipper/AssetRipper/releases/latest)
+
+          URL=$(echo "$API" | jq -r \
+            '[.assets[] | select(.name | test("linux.*x64";"i"))][0].browser_download_url // empty')
+
+          [ -n "$URL" ] || {
+            echo "::error::AssetRipper Linux x64 introuvable"
+            exit 1
+          }
+
+          curl -fL -o ar_archive "$URL"
+          mkdir -p ar
+
+          case "$URL" in
+            *.tar.xz) tar -xJf ar_archive -C ar ;;
+            *.tar.gz) tar -xzf ar_archive -C ar ;;
+            *.zip) unzip -q ar_archive -d ar ;;
+            *) echo "::error::Archive AssetRipper inconnue"; exit 1 ;;
+          esac
+
+          BIN=$(find ar -type f \
+            -name 'AssetRipper.GUI*' \
+            ! -name '*.dll' ! -name '*.pdb' ! -name '*.json' |
+            head -n1)
+
+          [ -n "$BIN" ] || {
+            echo "::error::Exécutable AssetRipper introuvable"
+            exit 1
+          }
+
+          chmod +x "$BIN"
+          echo "$PWD/$BIN" > ar_binary.txt
+
+      - name: Exporter le projet Unity
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          BIN=$(cat ar_binary.txt)
+
+          "$BIN" --headless --port 8888 --log \
+            --log-path "$PWD/logs/assetripper_internal.log" \
+            > logs/assetripper_stdout.log 2>&1 &
+
+          for i in $(seq 1 90); do
+            if curl -fsS localhost:8888 >/dev/null; then
+              break
+            fi
+            sleep 1
+          done
+
+          curl -fsS localhost:8888/LoadFile \
+            -X POST \
+            --data-urlencode "path=$PWD/game.apk"
+
+          curl -fsS localhost:8888/Export/UnityProject \
+            -X POST \
+            --data-urlencode "path=$PWD/export" \
+            --data-urlencode "createSubfolder=false"
+
+          for i in $(seq 1 120); do
+            if grep -q 'Finished post-export' \
+              logs/assetripper_internal.log; then
+              break
+            fi
+            sleep 2
+          done
+
+          [ -d export/ExportedProject/Assets ] || {
+            echo "::error::Export Unity introuvable ou incomplet"
+            find export -maxdepth 3
+            exit 1
+          }
+
+          echo "Export AssetRipper terminé"
+
+          echo "=== Scripts exportés ==="
+          find export/ExportedProject/Assets/Scripts -name '*.cs' 2>/dev/null | wc -l
+
+      - name: Réexporter avec le contenu des AssetBundles
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          BIN=$(cat ar_binary.txt)
+          B=export/ExportedProject/Assets/Resources/assetbundles
+
+          echo "Bundles .bytes trouvés : $(ls "$B"/*.bytes 2>/dev/null | wc -l)"
+
+          rm -rf game
+          mkdir -p game/bundles
+          unzip -q game.apk -d game/apk
+          cp "$B"/*.bytes game/bundles/ 2>/dev/null || true
+
+          # Arrêter la 1re instance d'AssetRipper
+          pkill -f "$BIN" || true
+          sleep 3
+
+          mv export export_apk_only
+          mkdir export
+
+          "$BIN" --headless --port 8889 --log \
+            --log-path "$PWD/logs/assetripper2_internal.log" \
+            > logs/assetripper2_stdout.log 2>&1 &
+
+          for i in $(seq 1 90); do
+            if curl -fsS localhost:8889 >/dev/null; then
+              break
+            fi
+            sleep 1
+          done
+
+          set +e
+          curl -fsS localhost:8889/LoadFolder \
+            -X POST \
+            --data-urlencode "path=$PWD/game"
+
+          curl -fsS localhost:8889/Export/UnityProject \
+            -X POST \
+            --data-urlencode "path=$PWD/export" \
+            --data-urlencode "createSubfolder=false"
+          set -e
+
+          for i in $(seq 1 240); do
+            if grep -q 'Finished post-export' \
+              logs/assetripper2_internal.log 2>/dev/null; then
+              break
+            fi
+            sleep 2
+          done
+
+          if [ ! -d export/ExportedProject/Assets ]; then
+            echo "::warning::2e export échoué, retour à l'export APK seul"
+            rm -rf export
+            mv export_apk_only export
+            exit 0
+          fi
+
+          echo "=== Diagnostic 2e export ==="
+          echo "Fichiers Assets : $(find export/ExportedProject/Assets -type f | wc -l)"
+          echo "Textures        : $(find export/ExportedProject/Assets \( -name '*.png' -o -name '*.jpg' -o -name '*.tga' \) | wc -l)"
+          echo "Prefabs         : $(find export/ExportedProject/Assets -name '*.prefab' | wc -l)"
+          echo "Meta avec assetBundleName : $(grep -rlE 'assetBundleName: [^ ]' export/ExportedProject/Assets --include=*.meta | wc -l)"
+          echo ".bytes présents : $(ls export/ExportedProject/Assets/Resources/assetbundles/*.bytes 2>/dev/null | wc -l)"
+
+          # Sécurité : si des .bytes manquent, les recopier depuis le 1er export
+          mkdir -p export/ExportedProject/Assets/Resources/assetbundles
+          for f in export_apk_only/ExportedProject/Assets/Resources/assetbundles/*; do
+            [ -e "$f" ] || continue
+            [ -e "export/ExportedProject/Assets/Resources/assetbundles/$(basename "$f")" ] ||
+              cp "$f" export/ExportedProject/Assets/Resources/assetbundles/
+          done
+
+          rm -rf export_apk_only
+
+      - name: Créer archive Unity
+        run: |
+          cd export
+          zip -qr ../export.zip .
+          ls -lh ../export.zip
+
+      - name: Upload Unity export
+        uses: actions/upload-artifact@v4
+        with:
+          name: unity-export
+          path: export.zip
+          retention-days: 3
+
+      - name: Upload logs AssetRipper
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: logs-rip
+          path: logs/
+          if-no-files-found: warn
+
+
+  # ============================================================
+  # JOB 3 : DUMP IL2CPP (secours si l'APK est en IL2CPP)
+  # ============================================================
+
+  il2cpp-dump:
+    name: Il2CppDumper (secours)
+    needs: detect
+    if: ${{ needs.detect.outputs.backend == 'il2cpp' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Préparer les dossiers
+        run: mkdir -p tools dump logs extracted
+
+      - name: Télécharger l'APK
+        uses: actions/download-artifact@v4
+        with:
+          name: apk
+
+      - name: Extraire les fichiers IL2CPP
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          unzip -o game.apk 'lib/*/libil2cpp.so' -d extracted/
+          unzip -o game.apk '*global-metadata.dat' -d extracted/
+
+          SO=$(find extracted -type f -name libil2cpp.so | head -n1)
+          META=$(find extracted -type f -name global-metadata.dat | head -n1)
+
+          [ -n "$SO" ] && [ -n "$META" ] || {
+            echo "::error::libil2cpp.so ou global-metadata.dat introuvable"
+            exit 1
+          }
+
+          cp "$SO" dump/libil2cpp.so
+          cp "$META" dump/global-metadata.dat
+          ls -lh dump/
+
+      - name: Télécharger Il2CppDumper
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          API=$(curl -fsSL \
+            https://api.github.com/repos/Perfare/Il2CppDumper/releases/latest)
+
+          URL=$(echo "$API" | jq -r \
+            '[.assets[] | select(.name | test("Il2CppDumper-net6";"i"))][0].browser_download_url // empty')
+
+          [ -n "$URL" ] || {
+            echo "::error::Il2CppDumper net6 introuvable"
+            exit 1
+          }
+
+          curl -fL -o dumper.zip "$URL"
+          mkdir -p tools/Il2CppDumper
+          unzip -q dumper.zip -d tools/Il2CppDumper
+
+      - name: Installer .NET 6
+        run: |
+          set -euo pipefail
+
+          wget -q https://dot.net/v1/dotnet-install.sh -O dotnet-install.sh
+          chmod +x dotnet-install.sh
+          ./dotnet-install.sh --channel 6.0 --runtime dotnet
+
+          echo "$HOME/.dotnet" >> "$GITHUB_PATH"
+          echo "DOTNET_ROOT=$HOME/.dotnet" >> "$GITHUB_ENV"
+
+      - name: Exécuter Il2CppDumper
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          cd tools/Il2CppDumper
+
+          set +e
+          dotnet Il2CppDumper.dll \
+            ../../dump/libil2cpp.so \
+            ../../dump/global-metadata.dat \
+            ../../dump/ \
+            </dev/null 2>&1 |
+            tee ../../logs/il2cppdumper.log
+          set -e
+
+          cd ../..
+
+          find dump -maxdepth 4 -type f -printf '%p (%s bytes)\n'
+
+          [ -s dump/dump.cs ] || {
+            echo "::error::dump.cs absent ou vide"
+            exit 1
+          }
+
+      - name: Créer archive IL2CPP
+        run: |
+          cd dump
+          zip -qr ../il2cpp_dump.zip .
+
+      - name: Upload résultats IL2CPP
+        uses: actions/upload-artifact@v4
+        with:
+          name: il2cpp-dump
+          path: il2cpp_dump.zip
+          retention-days: 5
+
+      - name: Upload logs IL2CPP
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: logs-il2cpp
+          path: logs/
+          if-no-files-found: warn
+
+
+  # ============================================================
+  # JOB 4 : UNITY IOS (Mono uniquement)
+  # ============================================================
+
+  unity-ios:
+    name: Unity iOS Build
+    needs: [detect, rip]
+    if: ${{ !cancelled() && needs.detect.outputs.backend == 'mono' && (needs.rip.result == 'success' || needs.rip.result == 'skipped') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+
+    env:
+      UNITY_EMAIL: ${{ secrets.UNITY_EMAIL }}
+      UNITY_PASSWORD: ${{ secrets.UNITY_PASSWORD }}
+      UNITY_VERSION: ${{ inputs.unity_version }}
+      FIX_TEXTURES: ${{ inputs.fix_textures && '1' || '0' }}
+
+    steps:
+      - name: Libérer de l'espace disque
+        run: |
+          sudo rm -rf \
+            /usr/share/dotnet \
+            /usr/local/lib/android \
+            /opt/ghc \
+            /opt/hostedtoolcache/CodeQL \
+            /usr/local/share/boost
+
+          df -h /
+
+      - name: Télécharger export Unity (ce run)
+        if: ${{ inputs.reuse_export_run_id == '' }}
+        uses: actions/download-artifact@v4
+        with:
+          name: unity-export
+
+      - name: Télécharger export Unity (run précédent)
+        if: ${{ inputs.reuse_export_run_id != '' }}
+        uses: actions/download-artifact@v4
+        with:
+          name: unity-export
+          run-id: ${{ inputs.reuse_export_run_id }}
+          github-token: ${{ github.token }}
+
+      - name: Décompresser projet
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          mkdir -p src logs
+          unzip -q export.zip -d src
+
+          PROJECT=src/ExportedProject
+          PV="$PROJECT/ProjectSettings/ProjectVersion.txt"
+
+          mkdir -p "$PROJECT/ProjectSettings"
+
+          if [ ! -f "$PV" ]; then
+            echo "::warning::Pas de ProjectVersion.txt (jeu Unity 4 ?). Version utilisée : $UNITY_VERSION"
+            printf 'm_EditorVersion: %s\n' "$UNITY_VERSION" > "$PV"
+          fi
+
+          cat "$PV"
+
+      - name: Retirer l'éventuel BOM des scripts C#
+        run: |
+          find src/ExportedProject/Assets -name '*.cs' -print0 |
+            xargs -0 -r sed -i '1s/^\xEF\xBB\xBF//'
+
+      # ----------------------------------------------------------
+      # CORRECTIFS DE COMPILATION (erreurs CS0104 / CS0110 / CS0227 / CS0079 / CS0571 / CS0029 / CS0619 / CS1061)
+      # ----------------------------------------------------------
+
+      - name: Correctif CompressionLevel (CS0104)
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          F=$(find src/ExportedProject/Assets -name CloudServer2.cs | head -n1)
+
+          if [ -z "$F" ]; then
+            echo "::warning::CloudServer2.cs introuvable"
+            exit 0
+          fi
+
+          if ! grep -q 'using CompressionLevel =' "$F"; then
+            sed -i '1i using CompressionLevel = Ionic.Zlib.CompressionLevel;' "$F"
+          fi
+
+          head -n 3 "$F"
+
+      - name: Correctif unsafe (CS0227)
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          # Méthode 1 : fichier de réponse du compilateur
+          printf -- '-unsafe\n' > src/ExportedProject/Assets/csc.rsp
+
+          # Méthode 2 : réglage Player Settings (si la clé existe déjà)
+          PS=src/ExportedProject/ProjectSettings/ProjectSettings.asset
+          if [ -f "$PS" ] && grep -q 'allowUnsafeCode:' "$PS"; then
+            sed -i 's/allowUnsafeCode: .*/allowUnsafeCode: 1/' "$PS"
+          fi
+
+          grep -n 'allowUnsafeCode' "$PS" || true
+
+      - name: Correctif EnvironmentUtility (CS0110)
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          python3 - <<'PY'
+          import glob, re, sys
+
+          root = "src/ExportedProject/Assets"
+          files = glob.glob(root + "/**/EnvironmentUtility.cs", recursive=True)
+
+          if not files:
+              print("EnvironmentUtility.cs introuvable, rien à faire")
+              sys.exit(0)
+
+          path = files[0]
+          with open(path, encoding="utf-8-sig") as f:
+              s = f.read()
+
+          print("=== EnvironmentUtility.cs AVANT (40 premières lignes) ===")
+          for i, l in enumerate(s.splitlines()[:40], 1):
+              print(f"{i:3}: {l}")
+
+          # Instruction complète, même sur plusieurs lignes, sans ancrage de ligne
+          pat = re.compile(
+              r'\bconst\s+([\w.<>\[\]?]+)\s+ActiveTargetPlatform\b[^;]*;', re.S)
+          m = pat.search(s)
+
+          if m:
+              typ = m.group(1)
+              simple = typ.split(".")[-1]
+              value = None
+
+              for cs in glob.glob(root + "/**/*.cs", recursive=True):
+                  try:
+                      t = open(cs, encoding="utf-8-sig", errors="ignore").read()
+                  except Exception:
+                      continue
+                  em = re.search(
+                      r'enum\s+' + re.escape(simple) + r'\b[^{]*\{([^}]*)\}', t)
+                  if not em:
+                      continue
+                  members, cur = [], -1
+                  for part in em.group(1).split(","):
+                      part = part.strip()
+                      nm = re.match(
+                          r'^(\w+)\s*(?:=\s*(-?(?:0x[0-9A-Fa-f]+|\d+)))?', part)
+                      if not nm:
+                          continue
+                      cur = int(nm.group(2), 0) if nm.group(2) else cur + 1
+                      members.append((nm.group(1), cur))
+                  ios = [x for x in members
+                         if re.search(r'ios|iphone|apple', x[0], re.I)]
+                  pick = (ios or members or [None])[0]
+                  print("Enum", simple, "->", members, "choix :", pick)
+                  if pick:
+                      value = pick[1]
+                  break
+
+              if value is not None:
+                  new = f"const {typ} ActiveTargetPlatform = ({typ}){value};"
+              elif simple in ("string", "String"):
+                  new = 'const string ActiveTargetPlatform = "iOS";'
+              elif simple in ("int", "Int32"):
+                  new = "const int ActiveTargetPlatform = 0;"
+              else:
+                  new = f"static readonly {typ} ActiveTargetPlatform = default({typ});"
+
+              s = s[:m.start()] + new + s[m.end():]
+              print("Remplacé par :", new)
+          else:
+              # Dernier recours : toutes les const du fichier -> static readonly
+              print("Motif non trouvé : toutes les const -> static readonly")
+              s = re.sub(r'\bconst\b', 'static readonly', s)
+
+          with open(path, "w", encoding="utf-8") as f:
+              f.write(s)
+
+          print("=== EnvironmentUtility.cs APRES (40 premières lignes) ===")
+          for i, l in enumerate(s.splitlines()[:40], 1):
+              print(f"{i:3}: {l}")
+          PY
+
+      - name: Correctif Debug ambigu (CS0104)
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          python3 - <<'PY'
+          import glob, re
+
+          root = "src/ExportedProject/Assets"
+          n = 0
+          for p in glob.glob(root + "/**/*.cs", recursive=True):
+              try:
+                  s = open(p, encoding="utf-8-sig", errors="ignore").read()
+              except Exception:
+                  continue
+              if (re.search(r'^\s*using\s+System\.Diagnostics\s*;', s, re.M)
+                      and re.search(r'^\s*using\s+UnityEngine\s*;', s, re.M)
+                      and not re.search(r'using\s+Debug\s*=', s)):
+                  with open(p, "w", encoding="utf-8") as f:
+                      f.write(re.sub(r"^([ \t]*)using\s+System\.Diagnostics\s*;", r"\1using Debug = UnityEngine.Debug;\n\g<0>", s, count=1, flags=re.M))
+                  n += 1
+          print("Fichiers corrigés (Debug) :", n)
+          PY
+
+      - name: Correctif OnlineSettings.downloaded (CS0079)
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          python3 - <<'PY'
+          import glob, re, sys
+
+          root = "src/ExportedProject/Assets"
+          files = glob.glob(root + "/**/OnlineSettings.cs", recursive=True)
+          if not files:
+              print("OnlineSettings.cs introuvable, rien à faire")
+              sys.exit(0)
+
+          path = files[0]
+          s = open(path, encoding="utf-8-sig").read()
+
+          print("=== AVANT (lignes contenant 'downloaded') ===")
+          for i, l in enumerate(s.splitlines(), 1):
+              if "downloaded" in l:
+                  print(f"{i:4}: {l}")
+
+          m = re.search(
+              r'((?:public|internal|private|protected)\s+)?((?:static\s+)?)event\s+([^;{=]+?)\s+downloaded\b\s*(;|\{)',
+              s)
+
+          if m:
+              acc = m.group(1) or ""
+              st = m.group(2) or ""
+              typ = m.group(3)
+              end = m.end()
+              if m.group(4) == "{":
+                  depth = 0
+                  j = m.end() - 1
+                  while j < len(s):
+                      if s[j] == "{":
+                          depth += 1
+                      elif s[j] == "}":
+                          depth -= 1
+                          if depth == 0:
+                              break
+                      j += 1
+                  end = j + 1
+              new = f"{acc}{st}{typ} downloaded;"
+              s = s[:m.start()] + new + s[end:]
+              print("Remplacé par :", new)
+          else:
+              print("Déclaration 'event ... downloaded' non trouvée")
+
+          with open(path, "w", encoding="utf-8") as f:
+              f.write(s)
+
+          print("=== APRES (lignes contenant 'downloaded') ===")
+          for i, l in enumerate(s.splitlines(), 1):
+              if "downloaded" in l:
+                  print(f"{i:4}: {l}")
+          PY
+
+      - name: Correctif accesseurs et delegates (CS0571)
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          python3 - <<'PY'
+          import glob, re
+
+          root = "src/ExportedProject/Assets"
+
+          # new Func<string>(null, (IntPtr)(void*)(ulong)(UIntPtr/*delegate*<string>*/)(&Type.get_Prop))
+          pat = re.compile(
+              r'new\s+([\w.]+(?:<[^>()]*>)?)\(\s*null\s*,\s*\(IntPtr\)\s*\(void\s*\*\)\s*\(ulong\)\s*'
+              r'\(UIntPtr\s*/\*delegate\*<[^*]*>\*/\)\s*\(&\s*([\w.]+)\)\s*\)')
+
+          def rep(m):
+              typ, target = m.group(1), m.group(2)
+              name = target.split(".")[-1]
+              if name.startswith("get_"):
+                  owner = target.rsplit(".", 1)[0] if "." in target else "this"
+                  return f"new {typ}(() => {owner}.{name[4:]})"
+              return f"new {typ}({target})"
+
+          n = 0
+          for p in glob.glob(root + "/**/*.cs", recursive=True):
+              try:
+                  s = open(p, encoding="utf-8-sig", errors="ignore").read()
+              except Exception:
+                  continue
+              s2 = pat.sub(rep, s)
+              s2 = re.sub(
+                  r'\.get_(syboAnalyticsUserId|deviceModel|deviceName|operatingSystem|processorType|graphicsDeviceName)\(\)',
+                  r'.\1', s2)
+              if s2 != s:
+                  with open(p, "w", encoding="utf-8") as f:
+                      f.write(s2)
+                  n += 1
+                  print("Corrigé :", p)
+          print("Fichiers corrigés :", n)
+          PY
+
+          F=$(find src/ExportedProject/Assets -name SecretPopup.cs | head -n1)
+          if [ -n "$F" ]; then
+            grep -n 'get_\|IntPtr' "$F" || echo "SecretPopup.cs : plus de get_ ni IntPtr"
+          fi
+
+      - name: Correctif Stream.CopyTo retournant un int (CS0029)
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          python3 - <<'PY'
+          import glob, re
+
+          root = "src/ExportedProject/Assets"
+
+          helper = """using System.IO;
+
+          public static class CIStreamHelper
+          {
+              public static int CopyToCount(Stream source, Stream destination)
+              {
+                  byte[] buffer = new byte[81920];
+                  int total = 0;
+                  int read;
+                  while ((read = source.Read(buffer, 0, buffer.Length)) > 0)
+                  {
+                      destination.Write(buffer, 0, read);
+                      total += read;
+                  }
+                  return total;
+              }
+          }
+          """
+          # Les espaces de tête dus à l'indentation YAML sont sans importance en C#
+          with open(root + "/CIStreamHelper.cs", "w", encoding="utf-8") as f:
+              f.write(helper)
+
+          pat = re.compile(r'(\breturn\s+|=\s*)([\w.]+)\.CopyTo\(([\w.]+)\)\s*;')
+
+          n = 0
+          for p in glob.glob(root + "/**/*.cs", recursive=True):
+              if p.endswith("CIStreamHelper.cs"):
+                  continue
+              try:
+                  s = open(p, encoding="utf-8-sig", errors="ignore").read()
+              except Exception:
+                  continue
+              s2 = pat.sub(r'\1CIStreamHelper.CopyToCount(\2, \3);', s)
+              if s2 != s:
+                  with open(p, "w", encoding="utf-8") as f:
+                      f.write(s2)
+                  n += 1
+                  print("Corrigé :", p)
+          print("Fichiers corrigés (CopyTo) :", n)
+          PY
+
+      - name: Correctif Application.CaptureScreenshot (CS0619)
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          find src/ExportedProject/Assets -name '*.cs' -print0 |
+            xargs -0 -r sed -i -E \
+              's/\bApplication\.CaptureScreenshot\(/ScreenCapture.CaptureScreenshot(/g'
+
+          grep -rn 'CaptureScreenshot' src/ExportedProject/Assets --include=*.cs || true
+
+      - name: Correctif UnityWebRequest.isError (CS1061)
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          python3 - <<'PY'
+          import glob, re
+
+          root = "src/ExportedProject/Assets"
+          pat = re.compile(r'\b([A-Za-z_][\w]*(?:\.[A-Za-z_][\w]*)*)\.isError\b')
+
+          def rep(m):
+              v = m.group(1)
+              return ("(" + v + ".result == UnityWebRequest.Result.ConnectionError || "
+                      + v + ".result == UnityWebRequest.Result.ProtocolError)")
+
+          n = 0
+          for p in glob.glob(root + "/**/*.cs", recursive=True):
+              try:
+                  s = open(p, encoding="utf-8-sig", errors="ignore").read()
+              except Exception:
+                  continue
+              if "UnityWebRequest" not in s or ".isError" not in s:
+                  continue
+              s2 = pat.sub(rep, s)
+              if s2 != s:
+                  with open(p, "w", encoding="utf-8") as f:
+                      f.write(s2)
+                  n += 1
+                  print("Corrigé :", p)
+          print("Fichiers corrigés (isError) :", n)
+          PY
+
+      - name: Stubs natifs GameCenter pour le linker iOS (Undefined symbols)
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          python3 - <<'PY'
+          import glob, re, os
+
+          root = "src/ExportedProject/Assets"
+
+          known = [
+              "_GameCenterGenerateIdentityVerificationSignature", "_GameCenterGetLocalPlayer",
+              "_GameCenterInit", "_GameCenterLoadAchievementDescriptions", "_GameCenterLoadAchievements",
+              "_GameCenterLoadFriends", "_GameCenterLoadLeaderboard", "_GameCenterLoadLeaderboardForIDs",
+              "_GameCenterLoadPhoto", "_GameCenterLoadPlayers", "_GameCenterReportAchievement",
+              "_GameCenterReportAchievements", "_GameCenterReportScore", "_GameCenterResetAchievements",
+              "_GameCenterShowLoginView", "_GameCenterShowView",
+          ]
+
+          INTS = {"int", "Int32", "uint", "UInt32", "bool", "Boolean", "short", "Int16", "ushort",
+                  "UInt16", "byte", "Byte", "sbyte", "SByte", "char", "Char"}
+
+          def cparam(t):
+              t = t.strip().replace("System.", "")
+              if t in ("string", "String"):
+                  return "const char*"
+              if t in INTS:
+                  return "int"
+              if t in ("float", "Single"):
+                  return "float"
+              if t in ("double", "Double"):
+                  return "double"
+              if t in ("long", "Int64", "ulong", "UInt64"):
+                  return "long long"
+              return "void*"
+
+          def cret(t):
+              t = t.strip().replace("System.", "")
+              if t == "void":
+                  return "void", ""
+              c = cparam(t)
+              if c == "const char*" or c == "void*":
+                  return c, "return NULL;"
+              return c, "return 0;"
+
+          funcs = {}
+          for p in glob.glob(root + "/**/GameCenterPlugin.cs", recursive=True):
+              s = open(p, encoding="utf-8-sig", errors="ignore").read()
+              for m in re.finditer(
+                      r'DllImport\(\s*"__Internal"[^\]]*\]\s*(?:\[[^\]]*\]\s*)*(?:public|private|internal|protected)?\s*static\s+extern\s+([\w.\[\]<>]+)\s+(\w+)\s*\(([^)]*)\)\s*;',
+                      s):
+                  ret, name, ps = m.group(1), m.group(2), m.group(3)
+                  ps = re.sub(r'\[[^\]]*\]', '', ps)
+                  params = []
+                  for x in [y.strip() for y in ps.split(",") if y.strip()]:
+                      toks = x.split()
+                      if toks and toks[0] in ("ref", "out", "in"):
+                          params.append("void*")
+                      elif len(toks) >= 2:
+                          params.append(cparam(toks[-2]))
+                      else:
+                          params.append("void*")
+                  funcs[name] = (ret, params)
+
+          print("Fonctions trouvées dans GameCenterPlugin.cs :", sorted(funcs))
+
+          for k in known:
+              if k not in funcs:
+                  print("Fonction absente du parsing, stub générique :", k)
+                  funcs[k] = ("void", [])
+
+          lines = ["#include <stddef.h>", ""]
+          for name in sorted(funcs):
+              ret, params = funcs[name]
+              cr, body = cret(ret)
+              args = ", ".join(f"{t} a{i}" for i, t in enumerate(params)) or "void"
+              voids = " ".join(f"(void)a{i};" for i in range(len(params)))
+              lines.append(f"{cr} {name}({args}) {{ {voids} {body} }}")
+          lines.append("")
+
+          out_dir = root + "/Plugins/iOS"
+          os.makedirs(out_dir, exist_ok=True)
+          with open(out_dir + "/GameCenterStubs.c", "w", encoding="utf-8") as f:
+              f.write("\n".join(lines))
+
+          print("=== GameCenterStubs.c ===")
+          print("\n".join(lines))
+          PY
+
+      - name: Pont DeviceUtility iOS (no platform bridge / user data path)
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          python3 - <<'PY'
+          import glob, os, re, sys
+
+          root = "src/ExportedProject/Assets"
+
+          sim = glob.glob(root + "/**/DeviceUtilitySimulated.cs", recursive=True)
+          dev = glob.glob(root + "/**/Plugins/DeviceUtility/DeviceUtility.cs", recursive=True)
+          if not sim or not dev:
+              print("::error::DeviceUtilitySimulated.cs ou DeviceUtility.cs introuvable")
+              sys.exit(1)
+
+          # 1) DeviceUtilityIOS = copie de DeviceUtilitySimulated adaptée à iOS
+          s = open(sim[0], encoding="utf-8-sig").read()
+          s = s.replace("DeviceUtilitySimulated", "DeviceUtilityIOS")
+
+          def set_body(src, name, value):
+              pat = re.compile(r'(public\s+string\s+' + name + r'\(\)\s*\{)[^{}]*(\})')
+              new, n = pat.subn(lambda m: m.group(1) + " return " + value + "; " + m.group(2), src, count=1)
+              print(name, "->", "OK" if n else "NON TROUVE")
+              return new
+
+          s = set_body(s, "GetUserDataPath", "Application.persistentDataPath")
+          s = set_body(s, "GetCachePath", "Application.temporaryCachePath")
+          s = set_body(s, "GetBundleIdentifier", "Application.identifier")
+          s = set_body(s, "GetBundleVersion", "Application.version")
+
+          pat = re.compile(r'(public\s+string\s+GetOSIdentifier\(\)\s*\{).*?default:\s*return\s+"other";\s*\}\s*\}', re.S)
+          s, n = pat.subn(lambda m: m.group(1) + ' return "ios"; }', s, count=1)
+          print("GetOSIdentifier ->", "OK" if n else "NON TROUVE")
+
+          out = os.path.join(os.path.dirname(sim[0]), "DeviceUtilityIOS.cs")
+          with open(out, "w", encoding="utf-8") as f:
+              f.write(s)
+          print("Créé :", out)
+
+          # 2) DeviceUtility.Init : ajouter le cas iOS
+          d = open(dev[0], encoding="utf-8-sig").read()
+          pat = re.compile(r'(case\s+RuntimePlatform\.Android\s*:\s*_platformBridge\s*=\s*DeviceUtilityAndroid\.CreatePlugin\(\)\s*;\s*break\s*;)')
+          d, n = pat.subn(lambda m: m.group(1) + "\n\t\t\tcase RuntimePlatform.IPhonePlayer:\n\t\t\t\t_platformBridge = DeviceUtilityIOS.CreatePlugin();\n\t\t\t\tbreak;", d, count=1)
+          print("DeviceUtility.Init ->", "OK" if n else "NON TROUVE")
+          with open(dev[0], "w", encoding="utf-8") as f:
+              f.write(d)
+
+          # 3) EnvironmentUtility : identifiant de plateforme
+          for p in glob.glob(root + "/**/EnvironmentUtility.cs", recursive=True):
+              e = open(p, encoding="utf-8-sig").read()
+              e2 = e.replace('ActiveTargetPlatformString = "android"', 'ActiveTargetPlatformString = "ios"')
+              if e2 != e:
+                  with open(p, "w", encoding="utf-8") as f:
+                      f.write(e2)
+                  print("ActiveTargetPlatformString -> ios")
+          PY
+
+      - name: Diagnostic shaders / matériaux / textures alpha
+        shell: bash
+        run: |
+          set +e
+          R=src/ExportedProject/Assets
+
+          echo "=== Shaders exportés (nombre puis les 15 plus gros) ==="
+          find "$R" -name '*.shader' | wc -l
+          find "$R" -name '*.shader' -printf '%s %p\n' | sort -rn | head -n 15
+
+          echo "=== Matériaux sans shader (m_Shader fileID 0) ==="
+          grep -rl --include='*.mat' 'm_Shader: {fileID: 0}' "$R" | wc -l
+          grep -rl --include='*.mat' 'm_Shader: {fileID: 0}' "$R" | head -n 20
+
+          echo "=== Textures *alpha* ==="
+          find "$R" -iname '*alpha*' \( -name '*.png' -o -name '*.jpg' -o -name '*.tga' \) | head -n 40
+
+          echo "=== Nombre total de textures ==="
+          find "$R" \( -name '*.png' -o -name '*.jpg' -o -name '*.tga' \) | wc -l
+
+          echo "=== Assets avec assetBundleName ==="
+          grep -rlE 'assetBundleName: [^ ]' "$R" --include=*.meta | wc -l
+
+          exit 0
+
+      - name: Fusionner les textures alpha séparées (*_alpha)
+        shell: bash
+        run: |
+          set +e
+          python3 -m pip install --quiet pillow 2>/dev/null ||
+            python3 -m pip install --quiet --break-system-packages pillow 2>/dev/null || true
+
+          python3 - <<'PY'
+          import glob, os, re, sys
+
+          try:
+              from PIL import Image
+          except Exception as e:
+              print("Pillow indisponible, fusion ignorée :", e)
+              sys.exit(0)
+
+          root = "src/ExportedProject/Assets"
+          exts = (".png", ".tga", ".jpg")
+          files = [p for p in glob.glob(root + "/**/*", recursive=True) if p.lower().endswith(exts)]
+          by_key = {}
+          for p in files:
+              d, f = os.path.split(p)
+              stem = os.path.splitext(f)[0]
+              by_key[(d, stem.lower())] = p
+
+          pat = re.compile(r'^(.*?)[ _\-]?(alpha)$', re.I)
+          merged = 0
+          for p in files:
+              d, f = os.path.split(p)
+              stem = os.path.splitext(f)[0]
+              m = pat.match(stem)
+              if not m or not m.group(1):
+                  continue
+              base = by_key.get((d, m.group(1).lower()))
+              if not base or base == p:
+                  continue
+              try:
+                  b = Image.open(base).convert("RGBA")
+                  a = Image.open(p).convert("L")
+                  if a.size != b.size:
+                      a = a.resize(b.size, Image.LANCZOS)
+                  b.putalpha(a)
+                  b.save(base if base.lower().endswith(".png") else os.path.splitext(base)[0] + ".png")
+                  merged += 1
+                  print("Fusionné :", base, "<-", p)
+              except Exception as e:
+                  print("Échec :", base, p, e)
+
+          print("Textures fusionnées :", merged)
+          PY
+
+          exit 0
+
+      - name: Script CIFixTextures (réglages d'import iOS)
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          mkdir -p src/ExportedProject/Assets/Editor
+
+          cat > src/ExportedProject/Assets/Editor/CIFixTextures.cs <<'CSEOF'
+          using System;
+          using UnityEditor;
+          using UnityEngine;
+
+          public static class CIFixTextures
+          {
+              public static void Apply()
+              {
+                  if (Environment.GetEnvironmentVariable("FIX_TEXTURES") == "0")
+                  {
+                      Debug.Log("CIFixTextures: désactivé");
+                      return;
+                  }
+
+                  try
+                  {
+                      string[] guids = AssetDatabase.FindAssets("t:Texture2D", new[] { "Assets" });
+                      int changed = 0;
+
+                      AssetDatabase.StartAssetEditing();
+                      try
+                      {
+                          foreach (string guid in guids)
+                          {
+                              string path = AssetDatabase.GUIDToAssetPath(guid);
+                              var imp = AssetImporter.GetAtPath(path) as TextureImporter;
+                              if (imp == null) continue;
+
+                              imp.crunchedCompression = false;
+
+                              var ps = imp.GetPlatformTextureSettings("iPhone");
+                              ps.overridden = true;
+                              ps.format = TextureImporterFormat.ASTC_4x4;
+                              ps.compressionQuality = 0;
+                              if (ps.maxTextureSize < 2048) ps.maxTextureSize = 2048;
+                              imp.SetPlatformTextureSettings(ps);
+
+                              changed++;
+                          }
+                      }
+                      finally
+                      {
+                          AssetDatabase.StopAssetEditing();
+                      }
+
+                      AssetDatabase.SaveAssets();
+                      Debug.Log("CIFixTextures: " + changed + " textures réglées pour iOS (ASTC 4x4)");
+                  }
+                  catch (Exception e)
+                  {
+                      Debug.LogWarning("CIFixTextures: " + e);
+                  }
+              }
+          }
+          CSEOF
+
+      - name: Correctif FacebookSession.GetState (Enum.Parse sur chaîne vide)
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          cat > src/ExportedProject/Assets/CIEnumHelper.cs <<'CSEOF'
+          public static class CIEnumHelper
+          {
+              public static object Parse(System.Type enumType, string value)
+              {
+                  return Parse(enumType, value, false);
+              }
+
+              public static object Parse(System.Type enumType, string value, bool ignoreCase)
+              {
+                  try
+                  {
+                      if (!string.IsNullOrEmpty(value))
+                          return System.Enum.Parse(enumType, value, ignoreCase);
+                  }
+                  catch (System.Exception)
+                  {
+                  }
+
+                  System.Array values = System.Enum.GetValues(enumType);
+                  return values.Length > 0 ? values.GetValue(0) : System.Enum.ToObject(enumType, 0);
+              }
+          }
+          CSEOF
+
+          python3 - <<'PY'
+          import glob, re
+
+          root = "src/ExportedProject/Assets"
+          files = glob.glob(root + "/**/FacebookSession.cs", recursive=True)
+          if not files:
+              print("FacebookSession.cs introuvable, rien à faire")
+          for p in files:
+              s = open(p, encoding="utf-8-sig").read()
+              s2, n = re.subn(r'\b(?:System\.)?Enum\.Parse\(', 'CIEnumHelper.Parse(', s)
+              with open(p, "w", encoding="utf-8") as f:
+                  f.write(s2)
+              print(p, ":", n, "Enum.Parse remplacés")
+          PY
+
+      - name: Notifications iOS (pas de pont Android sur iPhone)
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          python3 - <<'PY'
+          import glob, re
+
+          root = "src/ExportedProject/Assets"
+          files = glob.glob(root + "/**/Plugins/Notifications/Notifications.cs", recursive=True)
+          if not files:
+              print("::warning::Notifications.cs introuvable")
+          for p in files:
+              s = open(p, encoding="utf-8-sig").read()
+              pat = re.compile(r'AndroidNotifications\.Create\(([^)]*)\)')
+              s2, n = pat.subn(
+                  r'(UnityEngine.Application.platform == UnityEngine.RuntimePlatform.Android '
+                  r'? AndroidNotifications.Create(\1) : (INotifications)new DummyNotifications())',
+                  s)
+              with open(p, "w", encoding="utf-8") as f:
+                  f.write(s2)
+              print(p, ":", n, "remplacement(s) (DummyNotifications hors Android)")
+          PY
+
+      # ----------------------------------------------------------
+      # OVERLAY DE DIAGNOSTIC (affiche les erreurs dans le jeu)
+      # ----------------------------------------------------------
+
+      - name: Ajouter overlay de diagnostic
+        if: ${{ inputs.debug_overlay }}
+        run: |
+          mkdir -p src/ExportedProject/Assets
+
+          cat > src/ExportedProject/Assets/CIDebugOverlay.cs <<'EOF'
+          using UE = UnityEngine;
+          using SIO = System.IO;
+
+          public class CIDebugOverlay : UE.MonoBehaviour
+          {
+              static CIDebugOverlay inst;
+
+              readonly System.Collections.Generic.List<string> errors =
+                  new System.Collections.Generic.List<string>();
+
+              readonly System.Collections.Generic.List<string> logs =
+                  new System.Collections.Generic.List<string>();
+
+              bool show = false;
+              UE.Vector2 scroll;
+              string path;
+              string status = "";
+              float statusUntil;
+              UE.Rect logRect;
+
+              [UE.RuntimeInitializeOnLoadMethod(
+                  UE.RuntimeInitializeLoadType.BeforeSceneLoad)]
+              static void Init()
+              {
+                  if (inst != null) return;
+
+                  var go = new UE.GameObject("CIDebugOverlay");
+                  DontDestroyOnLoad(go);
+                  inst = go.AddComponent<CIDebugOverlay>();
+              }
+
+              void Awake()
+              {
+                  try
+                  {
+                      path = SIO.Path.Combine(
+                          UE.Application.persistentDataPath,
+                          "ci_log.txt");
+
+                      SIO.File.WriteAllText(
+                          path,
+                          "=== Subway Surfers diagnostic log ===\n" +
+                          "persistentDataPath: " + UE.Application.persistentDataPath + "\n" +
+                          "platform: " + UE.Application.platform + "\n" +
+                          "unity: " + UE.Application.unityVersion + "\n\n");
+                  }
+                  catch
+                  {
+                      path = null;
+                  }
+
+                  UE.Application.logMessageReceived += OnLog;
+              }
+
+              void OnDestroy()
+              {
+                  UE.Application.logMessageReceived -= OnLog;
+              }
+
+              void OnLog(string msg, string stack, UE.LogType type)
+              {
+                  string line = "[" + type + "] " + msg;
+
+                  if (type == UE.LogType.Error ||
+                      type == UE.LogType.Exception ||
+                      type == UE.LogType.Assert)
+                  {
+                      errors.Add(line);
+                      if (errors.Count > 200)
+                          errors.RemoveAt(0);
+                  }
+                  else
+                  {
+                      logs.Add(line);
+                      if (logs.Count > 200)
+                          logs.RemoveAt(0);
+                  }
+
+                  if (path != null)
+                  {
+                      try
+                      {
+                          SIO.File.AppendAllText(
+                              path,
+                              line + "\n" + stack + "\n");
+                      }
+                      catch {}
+                  }
+              }
+
+              // Défilement au doigt (le ScrollView IMGUI ne suit pas toujours le toucher sur iOS)
+              void Update()
+              {
+                  if (!show || UE.Input.touchCount != 1) return;
+
+                  var t = UE.Input.GetTouch(0);
+                  if (t.phase != UE.TouchPhase.Moved) return;
+
+                  float guiY = UE.Screen.height - t.position.y;
+                  if (guiY >= logRect.y && guiY <= logRect.yMax)
+                      scroll.y += t.deltaPosition.y;
+              }
+
+              void CopyAll()
+              {
+                  string all = "";
+
+                  try
+                  {
+                      if (path != null && SIO.File.Exists(path))
+                          all = SIO.File.ReadAllText(path);
+                  }
+                  catch {}
+
+                  if (all.Length == 0)
+                  {
+                      all =
+                          "ERREURS (" + errors.Count + ")\n" +
+                          string.Join("\n---\n", errors.ToArray()) +
+                          "\n\nLOGS\n" +
+                          string.Join("\n", logs.ToArray());
+                  }
+
+                  if (all.Length > 400000)
+                      all = all.Substring(all.Length - 400000);
+
+                  UE.GUIUtility.systemCopyBuffer = all;
+
+                  status = "COPIÉ : " + all.Length + " caractères";
+                  statusUntil = UE.Time.realtimeSinceStartup + 4f;
+              }
+
+              void OnGUI()
+              {
+                  int fs = UE.Mathf.Max(14, UE.Screen.height / 70);
+
+                  var btn = new UE.GUIStyle(UE.GUI.skin.button)
+                  {
+                      fontSize = fs
+                  };
+
+                  float top = UE.Screen.height * 0.05f;
+                  float bw = fs * 7.5f;
+                  float bw2 = fs * 11f;
+                  float bh = fs * 2.4f;
+                  float x = 10;
+
+                  if (UE.GUI.Button(
+                      new UE.Rect(x, top, bw, bh),
+                      show ? "LOG: ON" : "LOG: OFF", btn))
+                  {
+                      show = !show;
+                  }
+
+                  x += bw + 10;
+
+                  if (show)
+                  {
+                      if (UE.GUI.Button(new UE.Rect(x, top, bw2, bh), "COPIER TOUT", btn))
+                          CopyAll();
+
+                      x += bw2 + 10;
+
+                      if (UE.GUI.Button(new UE.Rect(x, top, bw * 0.8f, bh), "HAUT", btn))
+                          scroll.y = 0f;
+
+                      x += bw * 0.8f + 10;
+
+                      if (UE.GUI.Button(new UE.Rect(x, top, bw * 0.8f, bh), "BAS", btn))
+                          scroll.y = 1000000f;
+                  }
+
+                  if (!show) return;
+
+                  var style = new UE.GUIStyle(UE.GUI.skin.label)
+                  {
+                      fontSize = fs,
+                      wordWrap = true
+                  };
+
+                  style.normal.textColor = UE.Color.white;
+
+                  // Affichage limité aux derniers messages (un texte trop long casse l'IMGUI).
+                  // "COPIER TOUT" copie le fichier complet.
+                  int fromE = UE.Mathf.Max(0, errors.Count - 30);
+                  int fromL = UE.Mathf.Max(0, logs.Count - 20);
+
+                  string text =
+                      (UE.Time.realtimeSinceStartup < statusUntil ? status + "\n\n" : "") +
+                      "ERREURS (" + errors.Count + ")\n" +
+                      string.Join("\n---\n", errors.GetRange(fromE, errors.Count - fromE).ToArray()) +
+                      "\n\nLOGS\n" +
+                      string.Join("\n", logs.GetRange(fromL, logs.Count - fromL).ToArray());
+
+                  logRect = new UE.Rect(
+                      10, top + bh + 10,
+                      UE.Screen.width - 20,
+                      UE.Screen.height * 0.5f);
+
+                  UE.GUI.Box(logRect, "");
+
+                  UE.GUILayout.BeginArea(logRect);
+                  scroll = UE.GUILayout.BeginScrollView(scroll);
+                  UE.GUILayout.Label(text, style);
+                  UE.GUILayout.EndScrollView();
+                  UE.GUILayout.EndArea();
+              }
+          }
+          EOF
+
+      # ----------------------------------------------------------
+      # SCRIPT DE BUILD (compatible anciennes et récentes versions d'Unity)
+      # ----------------------------------------------------------
+
+      - name: Créer script CIBuild
+        run: |
+          mkdir -p src/ExportedProject/Assets/Editor
+
+          cat > src/ExportedProject/Assets/Editor/CIBuild.cs <<'EOF'
+          using System;
+          using System.IO;
+          using System.Linq;
+          using UnityEditor;
+          using UnityEditor.Build.Reporting;
+          #if UNITY_2021_2_OR_NEWER
+          using UnityEditor.Build;
+          #endif
+
+          public static class CIBuild
+          {
+              public static void Build()
+              {
+                  try
+                  {
+                      var scenes = EditorBuildSettings.scenes
+                          .Where(s => s.enabled)
+                          .Select(s => s.path)
+                          .ToArray();
+
+                      if (scenes.Length == 0)
+                          throw new Exception("Aucune scène activée");
+
+                      var outDir = Path.GetFullPath(
+                          Path.Combine(
+                              UnityEngine.Application.dataPath,
+                              "..", "build", "iOS"));
+
+                      Directory.CreateDirectory(outDir);
+
+                      // iOS impose IL2CPP (Mono n'existe pas sur iOS)
+          #if UNITY_2021_2_OR_NEWER
+                      PlayerSettings.SetScriptingBackend(
+                          NamedBuildTarget.iOS,
+                          ScriptingImplementation.IL2CPP);
+
+                      PlayerSettings.SetManagedStrippingLevel(
+                          NamedBuildTarget.iOS,
+                          ManagedStrippingLevel.Disabled);
+          #else
+                      PlayerSettings.SetScriptingBackend(
+                          BuildTargetGroup.iOS,
+                          ScriptingImplementation.IL2CPP);
+
+                      PlayerSettings.SetManagedStrippingLevel(
+                          BuildTargetGroup.iOS,
+                          ManagedStrippingLevel.Disabled);
+          #endif
+
+                      CIFixTextures.Apply();
+
+                      var options = new BuildPlayerOptions
+                      {
+                          scenes = scenes,
+                          locationPathName = outDir,
+                          target = BuildTarget.iOS,
+                          options = BuildOptions.None
+                      };
+
+                      var report = BuildPipeline.BuildPlayer(options);
+
+                      EditorApplication.Exit(
+                          report.summary.result == BuildResult.Succeeded
+                          ? 0 : 1);
+                  }
+                  catch (Exception e)
+                  {
+                      UnityEngine.Debug.LogError(
+                          "CIBUILD-EXCEPTION: " + e);
+
+                      EditorApplication.Exit(1);
+                  }
+              }
+          }
+          EOF
+
+      - name: Script CIBundles (reconstruction des AssetBundles pour iOS)
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          mkdir -p src/ExportedProject/Assets/Editor
+
+          cat > src/ExportedProject/Assets/Editor/CIBundles.cs <<'CSEOF'
+          using System;
+          using System.IO;
+          using UnityEditor;
+          using UnityEngine;
+
+          public static class CIBundles
+          {
+              public static void Rebuild()
+              {
+                  try
+                  {
+                      AssetDatabase.Refresh();
+
+                      string[] names = AssetDatabase.GetAllAssetBundleNames();
+                      Debug.Log("CIBundles: " + names.Length + " noms de bundles trouvés");
+                      if (names.Length == 0) return;
+
+                      string tmp = Path.GetFullPath(Path.Combine(Application.dataPath, "..", "ios_bundles"));
+                      if (Directory.Exists(tmp)) Directory.Delete(tmp, true);
+                      Directory.CreateDirectory(tmp);
+
+                      BuildPipeline.BuildAssetBundles(
+                          tmp,
+                          BuildAssetBundleOptions.ChunkBasedCompression,
+                          BuildTarget.iOS);
+
+                      string dst = Path.Combine(Application.dataPath, "Resources/assetbundles");
+                      int ok = 0, missing = 0;
+
+                      foreach (string f in Directory.GetFiles(tmp, "*", SearchOption.AllDirectories))
+                      {
+                          if (f.EndsWith(".manifest")) continue;
+
+                          string rel = f.Substring(tmp.Length + 1).Replace('\\', '/');
+                          if (rel == "ios_bundles") continue;
+
+                          string target = Path.Combine(dst, rel + ".bytes");
+                          if (File.Exists(target))
+                          {
+                              File.Copy(f, target, true);
+                              ok++;
+                          }
+                          else
+                          {
+                              missing++;
+                              Debug.LogWarning("CIBundles: pas de .bytes d'origine pour " + rel);
+                          }
+                      }
+
+                      Debug.Log("CIBundles: " + ok + " bundles iOS remplacés, " + missing + " sans correspondance");
+                      AssetDatabase.Refresh();
+                  }
+                  catch (Exception e)
+                  {
+                      Debug.LogError("CIBundles: " + e);
+                  }
+              }
+          }
+          CSEOF
+
+          # Appel depuis CIBuild.Build, juste avant CIFixTextures.Apply()
+          sed -i 's/CIFixTextures\.Apply();/CIBundles.Rebuild();\n                      CIFixTextures.Apply();/' \
+            src/ExportedProject/Assets/Editor/CIBuild.cs
+
+          grep -n 'CIBundles\|CIFixTextures' src/ExportedProject/Assets/Editor/CIBuild.cs
+
+      # ----------------------------------------------------------
+      # BUILD UNITY
+      # ----------------------------------------------------------
+
+      - name: Compiler Unity iOS
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          VER=$(grep -oP \
+            'm_EditorVersion: \K\S+' \
+            src/ExportedProject/ProjectSettings/ProjectVersion.txt)
+
+          echo "Version Unity du projet : $VER"
+
+          # La version d'origine (ex. 5.6.3p1) n'a souvent pas d'image Docker.
+          # On essaie donc plusieurs versions récentes, dans l'ordre.
+          # (Pas de 2019/2020 : leur activation de licence Personal échoue en CI.)
+          # Le projet garde sa version d'origine : Unity le mettra à niveau.
+          IMAGE=""
+          for V in "$VER" "$UNITY_VERSION" 2021.3.45f1 2022.3.62f1 2021.3.33f1 2021.3.16f1; do
+            [ -n "$V" ] || continue
+            echo "Essai de l'image : unityci/editor:ubuntu-${V}-ios-3"
+            if docker pull "unityci/editor:ubuntu-${V}-ios-3"; then
+              IMAGE="unityci/editor:ubuntu-${V}-ios-3"
+              break
+            fi
+          done
+
+          [ -n "$IMAGE" ] || {
+            echo "::error::Aucune image Docker Unity iOS trouvée"
+            exit 1
+          }
+
+          echo "Docker image utilisée : $IMAGE"
+
+          set +e
+
+          docker run --rm \
+            -e UNITY_EMAIL \
+            -e UNITY_PASSWORD \
+            -e FIX_TEXTURES \
+            -v "$PWD/src/ExportedProject:/project" \
+            -v "$PWD/logs:/logs" \
+            "$IMAGE" bash -c '
+              set -o pipefail
+
+              LC=$(find /opt/unity \
+                -name Unity.Licensing.Client \
+                -type f | head -n1)
+
+              if [ -n "$LC" ]; then
+                chmod +x "$LC"
+
+                "$LC" --activate-all \
+                  --username "$UNITY_EMAIL" \
+                  --password "$UNITY_PASSWORD" \
+                  --include-personal \
+                  2>&1 | tee /logs/license.log
+              fi
+
+              unity-editor \
+                -batchmode \
+                -nographics \
+                -quit \
+                -username "$UNITY_EMAIL" \
+                -password "$UNITY_PASSWORD" \
+                -projectPath /project \
+                -buildTarget iOS \
+                -executeMethod CIBuild.Build \
+                -logFile /logs/unity_build.log
+
+              echo $? > /logs/unity_exit.txt
+            '
+
+          DOCKER_EXIT=$?
+
+          set -e
+
+          sudo chown -R "$USER" src logs
+
+          UNITY_EXIT=$(cat logs/unity_exit.txt 2>/dev/null || echo 1)
+
+          echo "Docker exit : $DOCKER_EXIT"
+          echo "Unity exit : $UNITY_EXIT"
+
+          echo "=== Lignes CIBundles ==="
+          grep -E 'CIBundles' logs/unity_build.log | sort -u | head -n 60 || true
+
+          if [ "$UNITY_EXIT" != "0" ]; then
+            echo "=== Erreurs de compilation C# ==="
+            grep -E 'error CS[0-9]+' logs/unity_build.log | sort -u | head -n 60 || true
+            echo "=== Contexte des erreurs CS0029 / CS0079 / CS0571 / autres ==="
+            grep -oE 'Assets/[^()]+\.cs\([0-9]+,[0-9]+\): error CS(0029|0079|0571|0103|0117|0119|0246|0266|1061|1503)' logs/unity_build.log | sort -u | head -n 30 |
+              while IFS= read -r E; do
+                F="src/ExportedProject/${E%%(*}"
+                L=$(echo "$E" | sed -E 's/.*\(([0-9]+),.*/\1/')
+                echo "--- $E"
+                awk -v s=$((L>4?L-4:1)) -v e=$((L+3)) 'NR>=s && NR<=e {print NR": "$0}' "$F" || true
+              done || true
+            echo "=== Fin du log ==="
+            tail -n 60 logs/unity_build.log || true
+            echo "::error::Compilation Unity échouée"
+            exit 1
+          fi
+
+          if [ ! -f \
+            src/ExportedProject/build/iOS/Unity-iPhone.xcodeproj/project.pbxproj ]; then
+            echo "::error::Projet Xcode absent"
+            exit 1
+          fi
+
+          echo "Build Unity terminé"
+
+      - name: Résumé shaders et textures du build
+        if: always()
+        shell: bash
+        run: |
+          set +e
+          L=logs/unity_build.log
+          [ -f "$L" ] || exit 0
+
+          echo "=== Lignes shader / texture / CIFixTextures / CIBundles du log Unity ==="
+          grep -iE 'shader (error|warning)|shader .*(not supported|not found)|CIFixTextures|CIBundles|missing (shader|material|texture)' "$L" |
+            sort | uniq -c | sort -rn | head -n 60
+
+          exit 0
+
+      - name: Envoyer tous les logs et listes sur GoFile
+        if: always()
+        shell: bash
+        run: |
+          set +e
+          R=src/ExportedProject/Assets
+          mkdir -p logs report
+
+          {
+            echo "=== Shaders exportés ==="
+            find "$R" -name '*.shader' -printf '%s %p\n' | sort -rn
+            echo
+            echo "=== Matériaux sans shader (m_Shader fileID 0) ==="
+            grep -rl --include='*.mat' 'm_Shader: {fileID: 0}' "$R"
+            echo
+            echo "=== Textures *alpha* ==="
+            find "$R" -iname '*alpha*' \( -name '*.png' -o -name '*.jpg' -o -name '*.tga' \)
+            echo
+            echo "=== Toutes les textures (taille, chemin) ==="
+            find "$R" \( -name '*.png' -o -name '*.jpg' -o -name '*.tga' \) -printf '%s %p\n' | sort -rn
+            echo
+            echo "=== Lignes shader / texture / CIFixTextures / CIBundles du log Unity ==="
+            grep -iE 'shader (error|warning)|shader .*(not supported|not found)|CIFixTextures|CIBundles|missing (shader|material|texture)' logs/unity_build.log 2>/dev/null |
+              sort | uniq -c | sort -rn
+            echo
+            echo "=== Toutes les erreurs et warnings C# ==="
+            grep -E '(error|warning) CS[0-9]+' logs/unity_build.log 2>/dev/null | sort -u
+          } > report/diagnostic.txt 2>&1
+
+          find src/ExportedProject -type f -printf '%s %p\n' 2>/dev/null | sort -k2 > report/liste_fichiers_projet.txt
+          cp -r logs report/logs 2>/dev/null
+
+          mkdir -p report/sources
+          for N in Notifications.cs DummyNotifications.cs AndroidNotifications.cs FacebookSession.cs HouseKeeper.cs PauseScreen.cs AssetBundleCache.cs AssetBundleManager.cs OnlineSettingsManager.cs KilooWebClient.cs SocialManager.cs FriendGhostHandler.cs LoadLevelCtrl.cs UIAtlas.cs; do
+            find "$R" -name "$N" -print0 | while IFS= read -r -d '' F; do
+              cp "$F" "report/sources/$(echo "${F#src/ExportedProject/}" | tr '/' '_')"
+            done
+          done
+          for J in "$R"/Resources/assetbundlemanifests/*/*.json; do
+            cp "$J" "report/sources/$(echo "${J#src/ExportedProject/}" | tr '/' '_')" 2>/dev/null
+          done
+          find "$R/Resources/shaders" -name 'unlit - transparent colored*.shader' -exec cp {} report/sources/ \; 2>/dev/null
+          find "$R/Resources/assetbundles" -name '*.bytes' -printf '%s %f\n' 2>/dev/null | sort -rn > report/liste_bundles.txt
+
+          (cd report && zip -qr ../unity-logs-complets.zip .)
+          ls -lh unity-logs-complets.zip
+
+          RESP=""
+          for i in 1 2 3; do
+            RESP=$(curl -fsS --retry 2 \
+              -F "file=@unity-logs-complets.zip" \
+              https://upload.gofile.io/uploadfile || true)
+
+            if [ "$(echo "$RESP" | jq -r '.status // empty')" = "ok" ]; then
+              break
+            fi
+
+            echo "Tentative $i échouée : $RESP"
+            sleep 5
+          done
+
+          URL=$(echo "$RESP" | jq -r '.data.downloadPage // empty')
+
+          if [ -n "$URL" ]; then
+            echo "=============================="
+            echo "LOGS COMPLETS : $URL"
+            echo "=============================="
+            {
+              echo "## Logs complets (zip)"
+              echo ""
+              echo "$URL"
+            } >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "::warning::Upload GoFile des logs échoué"
+          fi
+
+          exit 0
+
+      - name: Upload logs Unity
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: unity-build-logs
+          path: logs/
+          if-no-files-found: warn
+
+      - name: Créer archive Xcode
+        run: |
+          cd src/ExportedProject/build/iOS
+
+          zip -qr "$GITHUB_WORKSPACE/xcode_project.zip" .
+
+          ls -lh "$GITHUB_WORKSPACE/xcode_project.zip"
+
+      - name: Upload projet Xcode
+        uses: actions/upload-artifact@v4
+        with:
+          name: xcode-project
+          path: xcode_project.zip
+          retention-days: 5
+
+
+  # ============================================================
+  # JOB 5 : XCODE + IPA + GOFILE
+  # ============================================================
+
+  xcode-ipa:
+    name: Xcode Archive + IPA
+    needs: unity-ios
+    runs-on: macos-latest
+    timeout-minutes: 90
+
+    outputs:
+      gofile_url: ${{ steps.gofile.outputs.url }}
+
+    steps:
+      - name: Télécharger projet Xcode
+        uses: actions/download-artifact@v4
+        with:
+          name: xcode-project
+
+      - name: Décompresser
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          mkdir -p xc out
+          unzip -q xcode_project.zip -d xc
+
+          find xc -name project.pbxproj | grep -q . || {
+            echo "::error::Aucun projet Xcode"
+            exit 1
+          }
+
+      - name: Afficher les versions Xcode
+        run: |
+          xcodebuild -version
+          xcodebuild -showsdks
+
+      - name: Archive Xcode
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          PBX=$(find xc -name project.pbxproj | head -n1)
+          PROJ=$(dirname "$PBX")
+
+          xcodebuild \
+            -project "$PROJ" \
+            -scheme Unity-iPhone \
+            -configuration Release \
+            -sdk iphoneos \
+            -archivePath out/Game.xcarchive \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            archive \
+            2>&1 | tee out/xcodebuild.log | tail -n 60
+
+      - name: Générer IPA
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          APP=$(find \
+            out/Game.xcarchive/Products/Applications \
+            -maxdepth 1 -name '*.app' | head -n1)
+
+          [ -n "$APP" ] || {
+            echo "::error::Aucun fichier APP"
+            exit 1
+          }
+
+          rm -rf Payload
+          mkdir -p Payload
+
+          cp -R "$APP" Payload/
+
+          zip -qry "out/${IPA_NAME}.ipa" Payload
+
+          ls -lh out/
+
+      - name: Upload IPA sur GoFile
+        id: gofile
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          IPA="out/${IPA_NAME}.ipa"
+
+          [ -f "$IPA" ] || {
+            echo "::error::IPA introuvable"
+            exit 1
+          }
+
+          RESP=""
+          for i in 1 2 3; do
+            RESP=$(curl -fsS --retry 2 \
+              -F "file=@${IPA}" \
+              https://upload.gofile.io/uploadfile || true)
+
+            if [ "$(echo "$RESP" | jq -r '.status // empty')" = "ok" ]; then
+              break
+            fi
+
+            echo "Tentative $i échouée : $RESP"
+            sleep 5
+          done
+
+          echo "$RESP" > out/gofile_response.json
+
+          URL=$(echo "$RESP" | jq -r '.data.downloadPage // empty')
+
+          [ -n "$URL" ] || {
+            echo "::error::Upload GoFile échoué"
+            exit 1
+          }
+
+          echo "url=$URL" >> "$GITHUB_OUTPUT"
+          echo "Lien GoFile : $URL"
+
+          {
+            echo "## IPA : ${IPA_NAME}"
+            echo ""
+            echo "$URL"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload IPA et logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ipa-and-logs
+          path: out/
+          retention-days: 5
+
+
+  # ============================================================
+  # JOB 6 : RAPPORT FINAL
+  # ============================================================
+
+  report:
+    name: Rapport final
+    needs:
+      - detect
+      - rip
+      - il2cpp-dump
+      - unity-ios
+      - xcode-ipa
+
+    if: always()
+    runs-on: ubuntu-latest
+
+    permissions:
+      actions: read
+      contents: read
+
+    env:
+      R_BACKEND: ${{ needs.detect.outputs.backend }}
+      R_DETECT: ${{ needs.detect.result }}
+      R_RIP: ${{ needs.rip.result }}
+      R_IL2CPP: ${{ needs.il2cpp-dump.result }}
+      R_UNITY: ${{ needs.unity-ios.result }}
+      R_IPA: ${{ needs.xcode-ipa.result }}
+      R_GOFILE: ${{ needs.xcode-ipa.outputs.gofile_url }}
+
+    steps:
+      - name: Générer le rapport
+        shell: bash
+        run: |
+          icon() {
+            case "$1" in
+              success) echo "✅" ;;
+              failure) echo "❌" ;;
+              skipped) echo "⏭️" ;;
+              cancelled) echo "🚫" ;;
+              *) echo "⚠️" ;;
+            esac
+          }
+
+          {
+            echo "# Subway Surfers 2014 - Rapport final"
+            echo ""
+            echo "Backend détecté : **${R_BACKEND:-inconnu}**"
+            echo ""
+            echo "| Job | Résultat |"
+            echo "|---|---|"
+            echo "| APK + détection | $(icon "$R_DETECT") $R_DETECT |"
+            echo "| AssetRipper | $(icon "$R_RIP") $R_RIP |"
+            echo "| Dump IL2CPP (secours) | $(icon "$R_IL2CPP") $R_IL2CPP |"
+            echo "| Unity iOS | $(icon "$R_UNITY") $R_UNITY |"
+            echo "| Xcode IPA | $(icon "$R_IPA") $R_IPA |"
+            echo ""
+            if [ -n "$R_GOFILE" ]; then
+              echo "## Téléchargement IPA"
+              echo ""
+              echo "$R_GOFILE"
+              echo ""
+            fi
+            echo "## Artefacts possibles"
+            echo ""
+            echo "- managed-dlls (DLL du jeu, à ouvrir avec ILSpy)"
+            echo "- unity-export"
+            echo "- unity-build-logs (unity_build.log : erreurs de compilation)"
+            echo "- xcode-project"
+            echo "- ipa-and-logs"
+            echo "- il2cpp-dump (si IL2CPP)"
+          } >> "$GITHUB_STEP_SUMMARY"
