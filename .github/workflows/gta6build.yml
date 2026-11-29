@@ -1491,6 +1491,57 @@ jobs:
           print("Fichiers corrigés (GUILayer) :", n)
           PY
 
+      - name: Correctif Adverty NotImplementedException (iOS)
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          python3 - <<'PY'
+          import glob, re
+
+          root = "src/ExportedProject/Assets"
+
+          # Méthode dont le corps est uniquement : throw new NotImplementedException();
+          pat = re.compile(
+              r'(?P<sig>(?:(?:public|private|internal|protected|static|override|virtual)\s+)*'
+              r'(?P<ret>[\w.<>\[\]]+)\s+(?P<name>\w+)\s*\((?P<args>[^)]*)\))'
+              r'\s*\{\s*throw\s+new\s+(?:System\.)?NotImplementedException\(\s*(?:"[^"]*")?\s*\)\s*;\s*\}')
+
+          def rep(m):
+              ret = m.group("ret")
+              if ret in ("new", "return", "else"):
+                  return m.group(0)
+              sig = m.group("sig")
+              if ret == "void":
+                  return sig + " { }"
+              return sig + " { return default(" + ret + "); }"
+
+          fixed_files = 0
+          others = {}
+          for p in glob.glob(root + "/**/*.cs", recursive=True):
+              try:
+                  s = open(p, encoding="utf-8-sig", errors="ignore").read()
+              except Exception:
+                  continue
+              if "NotImplementedException" not in s:
+                  continue
+              is_adverty = "/Adverty/" in p.replace("\\", "/") or p.endswith("IosUtils.cs")
+              if is_adverty:
+                  s2, n = pat.subn(rep, s)
+                  if s2 != s:
+                      with open(p, "w", encoding="utf-8") as f:
+                          f.write(s2)
+                      fixed_files += 1
+                      print("Corrigé :", p, "(", n, "méthode(s) )")
+              else:
+                  others[p] = s.count("NotImplementedException")
+
+          print("Fichiers Adverty corrigés :", fixed_files)
+          print("Autres fichiers avec NotImplementedException (diagnostic) :", len(others))
+          for p, c in sorted(others.items())[:40]:
+              print("  ", c, p)
+          PY
+
       # ----------------------------------------------------------
       # OVERLAY DE DIAGNOSTIC (affiche les erreurs dans le jeu)
       # ----------------------------------------------------------
