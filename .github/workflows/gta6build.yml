@@ -1368,6 +1368,39 @@ jobs:
           print("Fichiers corrigés (NaughtyAttributes.Editor / EnumButtonSelect) :", n)
           PY
 
+      - name: Correctif GUILayer supprimé (CS0619 / CS1503)
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          python3 - <<'PY'
+          import glob, re
+
+          root = "src/ExportedProject/Assets"
+          # Lignes du type : Object.Destroy(component.GetComponent<GUILayer>());
+          pat = re.compile(
+              r'^[ \t]*(?:UnityEngine\.)?(?:Object\.)?Destroy\([^;\n]*\bGUILayer\b[^;\n]*\)\s*;[ \t]*\r?\n',
+              re.M)
+
+          n = 0
+          for p in glob.glob(root + "/**/*.cs", recursive=True):
+              try:
+                  s = open(p, encoding="utf-8-sig", errors="ignore").read()
+              except Exception:
+                  continue
+              if "GUILayer" not in s:
+                  continue
+              s2 = pat.sub("", s)
+              if s2 != s:
+                  with open(p, "w", encoding="utf-8") as f:
+                      f.write(s2)
+                  n += 1
+                  print("Corrigé :", p)
+              if "GUILayer" in s2:
+                  print("::warning::GUILayer encore présent dans", p)
+          print("Fichiers corrigés (GUILayer) :", n)
+          PY
+
       # ----------------------------------------------------------
       # OVERLAY DE DIAGNOSTIC (affiche les erreurs dans le jeu)
       # ----------------------------------------------------------
