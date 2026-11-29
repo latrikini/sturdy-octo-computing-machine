@@ -16,7 +16,7 @@ on:
       unity_version:
         description: "Version Unity (vide = détectée dans ProjectSettings/ProjectVersion.txt)"
         required: false
-        default: ""
+        default: "2021.3.45f1"
         type: string
       image_suffix:
         description: "Suffixe de l'image Docker unityci (ubuntu-<version>-ios-<suffixe>)"
