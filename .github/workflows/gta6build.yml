@@ -2132,6 +2132,23 @@ jobs:
             exit 1
           }
 
+      - name: Activer l'accès aux fichiers du jeu (app Fichiers, pour ci_log.txt)
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          PLIST=$(find xc -maxdepth 2 -name Info.plist | head -n1)
+          echo "Info.plist : $PLIST"
+          [ -n "$PLIST" ] || { echo "::warning::Info.plist introuvable"; exit 0; }
+
+          for K in UIFileSharingEnabled LSSupportsOpeningDocumentsInPlace; do
+            /usr/libexec/PlistBuddy -c "Add :$K bool true" "$PLIST" 2>/dev/null ||
+              /usr/libexec/PlistBuddy -c "Set :$K true" "$PLIST"
+          done
+
+          /usr/libexec/PlistBuddy -c "Print :UIFileSharingEnabled" "$PLIST"
+          /usr/libexec/PlistBuddy -c "Print :LSSupportsOpeningDocumentsInPlace" "$PLIST"
+
       - name: Afficher les versions Xcode
         run: |
           xcodebuild -version
