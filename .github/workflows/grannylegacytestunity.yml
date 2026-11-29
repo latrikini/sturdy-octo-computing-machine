@@ -1160,6 +1160,101 @@ jobs:
           }
           CSEOF
 
+      - name: Correctif FacebookSession.GetState (Enum.Parse sur chaîne vide)
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          cat > src/ExportedProject/Assets/CIEnumHelper.cs <<'CSEOF'
+          public static class CIEnumHelper
+          {
+              public static object Parse(System.Type enumType, string value)
+              {
+                  return Parse(enumType, value, false);
+              }
+
+              public static object Parse(System.Type enumType, string value, bool ignoreCase)
+              {
+                  try
+                  {
+                      if (!string.IsNullOrEmpty(value))
+                          return System.Enum.Parse(enumType, value, ignoreCase);
+                  }
+                  catch (System.Exception)
+                  {
+                  }
+
+                  System.Array values = System.Enum.GetValues(enumType);
+                  return values.Length > 0 ? values.GetValue(0) : System.Enum.ToObject(enumType, 0);
+              }
+          }
+          CSEOF
+
+          python3 - <<'PY'
+          import glob, re
+
+          root = "src/ExportedProject/Assets"
+          files = glob.glob(root + "/**/FacebookSession.cs", recursive=True)
+          if not files:
+              print("FacebookSession.cs introuvable, rien à faire")
+          for p in files:
+              s = open(p, encoding="utf-8-sig").read()
+              s2, n = re.subn(r'\b(?:System\.)?Enum\.Parse\(', 'CIEnumHelper.Parse(', s)
+              with open(p, "w", encoding="utf-8") as f:
+                  f.write(s2)
+              print(p, ":", n, "Enum.Parse remplacés")
+          PY
+
+      - name: Notifications iOS (pas de pont Android sur iPhone)
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          python3 - <<'PY'
+          import glob, re
+
+          root = "src/ExportedProject/Assets"
+
+          def find(name):
+              r = glob.glob(root + "/**/" + name, recursive=True)
+              return r[0] if r else None
+
+          notif = find("Notifications.cs")
+          dummy = find("DummyNotifications.cs")
+          android = find("AndroidNotifications.cs")
+          print("Notifications.cs :", notif)
+          print("DummyNotifications.cs :", dummy)
+          print("AndroidNotifications.cs :", android)
+
+          done = False
+
+          if notif and dummy:
+              n = open(notif, encoding="utf-8-sig").read()
+              d = open(dummy, encoding="utf-8-sig").read()
+              m = re.search(r'static\s+[\w.<>\[\]]+\s+(Create\w*)\s*\(', d)
+              print("Méthode statique de DummyNotifications :", m.group(1) if m else None)
+              if m and "AndroidNotifications.Create(" in n:
+                  n2 = n.replace("AndroidNotifications.Create(", "DummyNotifications." + m.group(1) + "(")
+                  with open(notif, "w", encoding="utf-8") as f:
+                      f.write(n2)
+                  print("Notifications.cs : AndroidNotifications.Create -> DummyNotifications." + m.group(1))
+                  done = True
+
+          if not done and android:
+              a = open(android, encoding="utf-8-sig").read()
+              a2, k = re.subn(
+                  r'(void\s+Init\s*\(\s*bool\s+receiveNotifications\s*\)\s*\{)',
+                  r'\1\n\t\t\tif (UnityEngine.Application.platform != UnityEngine.RuntimePlatform.Android) { return; }',
+                  a, count=1)
+              if k:
+                  with open(android, "w", encoding="utf-8") as f:
+                      f.write(a2)
+                  print("AndroidNotifications.Init : garde ajoutée (retour immédiat hors Android)")
+                  done = True
+
+          print("Correctif notifications appliqué :", done)
+          PY
+
       # ----------------------------------------------------------
       # OVERLAY DE DIAGNOSTIC (affiche les erreurs dans le jeu)
       # ----------------------------------------------------------
@@ -1621,6 +1716,18 @@ jobs:
 
           find src/ExportedProject -type f -printf '%s %p\n' 2>/dev/null | sort -k2 > report/liste_fichiers_projet.txt
           cp -r logs report/logs 2>/dev/null
+
+          mkdir -p report/sources
+          for N in Notifications.cs DummyNotifications.cs AndroidNotifications.cs FacebookSession.cs HouseKeeper.cs PauseScreen.cs AssetBundleCache.cs AssetBundleManager.cs OnlineSettingsManager.cs KilooWebClient.cs SocialManager.cs FriendGhostHandler.cs LoadLevelCtrl.cs UIAtlas.cs; do
+            find "$R" -name "$N" -print0 | while IFS= read -r -d '' F; do
+              cp "$F" "report/sources/$(echo "${F#src/ExportedProject/}" | tr '/' '_')"
+            done
+          done
+          for J in "$R"/Resources/assetbundlemanifests/*/*.json; do
+            cp "$J" "report/sources/$(echo "${J#src/ExportedProject/}" | tr '/' '_')" 2>/dev/null
+          done
+          find "$R/Resources/shaders" -name 'unlit - transparent colored*.shader' -exec cp {} report/sources/ \; 2>/dev/null
+          find "$R/Resources/assetbundles" -name '*.bytes' -printf '%s %f\n' 2>/dev/null | sort -rn > report/liste_bundles.txt
 
           (cd report && zip -qr ../unity-logs-complets.zip .)
           ls -lh unity-logs-complets.zip
