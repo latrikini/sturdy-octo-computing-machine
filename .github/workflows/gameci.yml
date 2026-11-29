@@ -1,0 +1,722 @@
+name: Night Forest - Unity iOS to IPA (GoFile)
+
+on:
+  workflow_dispatch:
+    inputs:
+      unity_version:
+        description: "Version Unity (image Docker)"
+        required: false
+        default: "2021.3.45f1"
+        type: string
+
+permissions:
+  contents: read
+  actions: read
+
+env:
+  IPA_NAME: "Night Forest"
+
+jobs:
+
+  # ============================================================
+  # JOB 1 : CREER LE PROJET UNITY + BUILD IOS (Docker)
+  # ============================================================
+
+  unity-ios:
+    name: Unity iOS Build
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+
+    env:
+      UNITY_EMAIL: ${{ secrets.UNITY_EMAIL }}
+      UNITY_PASSWORD: ${{ secrets.UNITY_PASSWORD }}
+      UNITY_VERSION: ${{ inputs.unity_version }}
+
+    steps:
+      - name: Créer la structure du projet
+        run: |
+          mkdir -p proj/Assets/Editor proj/Assets/Scripts proj/Packages logs
+
+          cat > proj/Packages/manifest.json <<'EOF'
+          {
+            "dependencies": {
+              "com.unity.modules.ai": "1.0.0",
+              "com.unity.modules.animation": "1.0.0",
+              "com.unity.modules.assetbundle": "1.0.0",
+              "com.unity.modules.audio": "1.0.0",
+              "com.unity.modules.imageconversion": "1.0.0",
+              "com.unity.modules.imgui": "1.0.0",
+              "com.unity.modules.jsonserialize": "1.0.0",
+              "com.unity.modules.particlesystem": "1.0.0",
+              "com.unity.modules.physics": "1.0.0",
+              "com.unity.modules.screencapture": "1.0.0",
+              "com.unity.modules.subsystems": "1.0.0",
+              "com.unity.modules.textrendering": "1.0.0",
+              "com.unity.modules.ui": "1.0.0",
+              "com.unity.modules.uielements": "1.0.0"
+            }
+          }
+          EOF
+
+      # ----------------------------------------------------------
+      # SCRIPTS DU JEU (runtime)
+      # ----------------------------------------------------------
+
+      - name: Script ChestInfo
+        run: |
+          cat > proj/Assets/Scripts/ChestInfo.cs <<'EOF'
+          using System.Collections;
+          using UnityEngine;
+
+          public class ChestInfo : MonoBehaviour
+          {
+              public bool real;
+              public MeshRenderer labelRenderer;
+
+              [System.NonSerialized] public bool ready;
+              [System.NonSerialized] public bool warned;
+
+              IEnumerator Start()
+              {
+                  if (labelRenderer != null)
+                  {
+                      labelRenderer.enabled = true;
+                      yield return null;
+                      yield return null;
+
+                      // Ajuster la taille du texte pour qu'il tienne sur la face du coffre
+                      float w = labelRenderer.localBounds.size.x * labelRenderer.transform.lossyScale.x;
+                      if (w > 0.001f)
+                          labelRenderer.transform.localScale *= 0.9f / w;
+
+                      labelRenderer.enabled = false;
+                  }
+                  ready = true;
+              }
+          }
+          EOF
+
+      - name: Script ForestGame
+        run: |
+          cat > proj/Assets/Scripts/ForestGame.cs <<'EOF'
+          using UnityEngine;
+          using UnityEngine.SceneManagement;
+
+          public class ForestGame : MonoBehaviour
+          {
+              public CharacterController player;
+              public Transform cam;
+
+              ChestInfo[] chests;
+              float yaw, pitch, vy;
+              int moveId = -1, lookId = -1;
+              Vector2 moveOrigin, moveVec;
+              bool won;
+              float startTime, finishTime, msgUntil;
+              string msg = "";
+
+              void Start()
+              {
+                  chests = FindObjectsOfType<ChestInfo>();
+                  Application.targetFrameRate = 60;
+                  QualitySettings.vSyncCount = 0;
+                  Screen.sleepTimeout = SleepTimeout.NeverSleep;
+                  yaw = player.transform.eulerAngles.y;
+                  startTime = Time.time;
+              }
+
+              void HandleTouch()
+              {
+                  foreach (Touch t in Input.touches)
+                  {
+                      if (t.phase == TouchPhase.Began)
+                      {
+                          if (t.position.x < Screen.width * 0.5f)
+                          {
+                              if (moveId == -1)
+                              {
+                                  moveId = t.fingerId;
+                                  moveOrigin = t.position;
+                              }
+                          }
+                          else if (lookId == -1)
+                          {
+                              lookId = t.fingerId;
+                          }
+                      }
+                      else if (t.phase == TouchPhase.Ended || t.phase == TouchPhase.Canceled)
+                      {
+                          if (t.fingerId == moveId) { moveId = -1; moveVec = Vector2.zero; }
+                          if (t.fingerId == lookId) { lookId = -1; }
+                      }
+                      else
+                      {
+                          if (t.fingerId == moveId)
+                          {
+                              Vector2 d = (t.position - moveOrigin) / (Screen.height * 0.12f);
+                              moveVec = Vector2.ClampMagnitude(d, 1f);
+                          }
+                          else if (t.fingerId == lookId && t.phase == TouchPhase.Moved)
+                          {
+                              yaw += t.deltaPosition.x * 0.12f;
+                              pitch = Mathf.Clamp(pitch - t.deltaPosition.y * 0.12f, -80f, 80f);
+                          }
+                      }
+                  }
+
+                  // Clavier / souris (test sur ordinateur)
+                  if (Input.touchCount == 0)
+                  {
+                      moveVec = new Vector2(Input.GetAxis("Horizontal"), Input.GetAxis("Vertical"));
+                      if (Input.GetMouseButton(0))
+                      {
+                          yaw += Input.GetAxis("Mouse X") * 3f;
+                          pitch = Mathf.Clamp(pitch - Input.GetAxis("Mouse Y") * 3f, -80f, 80f);
+                      }
+                  }
+              }
+
+              void Update()
+              {
+                  if (won) return;
+
+                  HandleTouch();
+
+                  player.transform.rotation = Quaternion.Euler(0f, yaw, 0f);
+                  cam.localRotation = Quaternion.Euler(pitch, 0f, 0f);
+
+                  Vector3 dir = player.transform.right * moveVec.x + player.transform.forward * moveVec.y;
+                  if (player.isGrounded) vy = -1f; else vy -= 12f * Time.deltaTime;
+
+                  Vector3 v = dir * 3.2f;
+                  v.y = vy;
+                  player.Move(v * Time.deltaTime);
+
+                  // Limites de la forêt
+                  Vector3 p = player.transform.position;
+                  float lim = 56f;
+                  if (Mathf.Abs(p.x) > lim || Mathf.Abs(p.z) > lim)
+                  {
+                      p.x = Mathf.Clamp(p.x, -lim, lim);
+                      p.z = Mathf.Clamp(p.z, -lim, lim);
+                      player.enabled = false;
+                      player.transform.position = p;
+                      player.enabled = true;
+                  }
+
+                  foreach (ChestInfo c in chests)
+                  {
+                      Vector3 to = c.transform.position + Vector3.up * 0.4f - cam.position;
+                      float dist = to.magnitude;
+
+                      // Le texte n'apparaît que dans le faisceau de la lampe, assez près
+                      if (c.ready && c.labelRenderer != null)
+                          c.labelRenderer.enabled = dist < 9f && Vector3.Angle(cam.forward, to) < 28f;
+
+                      Vector3 flat = c.transform.position - player.transform.position;
+                      flat.y = 0f;
+                      if (flat.magnitude < 2.2f)
+                      {
+                          if (c.real)
+                          {
+                              won = true;
+                              finishTime = Time.time - startTime;
+                              return;
+                          }
+                          if (!c.warned)
+                          {
+                              c.warned = true;
+                              msg = "Ce n'est pas le bon coffre... lis bien l'inscription !";
+                              msgUntil = Time.time + 3f;
+                          }
+                      }
+                  }
+              }
+
+              void OnGUI()
+              {
+                  int fs = Mathf.Max(18, Screen.height / 22);
+                  var label = new GUIStyle(GUI.skin.label);
+                  label.fontSize = fs;
+                  label.alignment = TextAnchor.UpperCenter;
+                  label.wordWrap = true;
+                  label.normal.textColor = Color.white;
+
+                  if (!won && Time.time - startTime < 14f)
+                      GUI.Label(new Rect(20, 20, Screen.width - 40, fs * 4),
+                          "Trouve le coffre « Sg baa » avec ta lampe torche !\nGauche : bouger — Droite : regarder", label);
+
+                  if (!won && Time.time < msgUntil)
+                      GUI.Label(new Rect(20, Screen.height * 0.75f, Screen.width - 40, fs * 3), msg, label);
+
+                  if (won)
+                  {
+                      float w = Screen.width, h = Screen.height;
+                      GUI.Box(new Rect(w * 0.15f, h * 0.2f, w * 0.7f, h * 0.6f), "");
+                      GUI.Label(new Rect(w * 0.15f, h * 0.27f, w * 0.7f, h * 0.3f),
+                          "BRAVO !\nTu as trouvé le coffre « Sg baa »\nTu as gagné en " + Mathf.RoundToInt(finishTime) + " secondes", label);
+
+                      var btn = new GUIStyle(GUI.skin.button);
+                      btn.fontSize = fs;
+                      if (GUI.Button(new Rect(w * 0.35f, h * 0.6f, w * 0.3f, h * 0.12f), "Rejouer", btn))
+                          SceneManager.LoadScene(0);
+                  }
+              }
+          }
+          EOF
+
+      # ----------------------------------------------------------
+      # SCRIPT EDITOR : construit la scène et lance le build iOS
+      # ----------------------------------------------------------
+
+      - name: Script CIBuild (génération de la forêt + build)
+        run: |
+          cat > proj/Assets/Editor/CIBuild.cs <<'EOF'
+          using System;
+          using System.Collections.Generic;
+          using System.IO;
+          using UnityEditor;
+          using UnityEditor.Build;
+          using UnityEditor.Build.Reporting;
+          using UnityEditor.SceneManagement;
+          using UnityEngine;
+          using UnityEngine.Rendering;
+
+          public static class CIBuild
+          {
+              static Material Mat(string name, Color c, float smooth)
+              {
+                  Directory.CreateDirectory("Assets/Materials");
+                  var m = new Material(Shader.Find("Standard"));
+                  m.color = c;
+                  m.SetFloat("_Glossiness", smooth);
+                  AssetDatabase.CreateAsset(m, "Assets/Materials/" + name + ".mat");
+                  return m;
+              }
+
+              static Vector3 Polar(float deg, float dist)
+              {
+                  float r = deg * Mathf.Deg2Rad;
+                  return new Vector3(Mathf.Sin(r) * dist, 0f, Mathf.Cos(r) * dist);
+              }
+
+              static GameObject Part(PrimitiveType type, Transform parent, Vector3 pos, Vector3 scale, Material mat, bool collider)
+              {
+                  var g = GameObject.CreatePrimitive(type);
+                  g.transform.SetParent(parent, false);
+                  g.transform.localPosition = pos;
+                  g.transform.localScale = scale;
+                  g.GetComponent<Renderer>().sharedMaterial = mat;
+                  if (!collider)
+                      UnityEngine.Object.DestroyImmediate(g.GetComponent<Collider>());
+                  return g;
+              }
+
+              static void MakeChest(string label, bool real, Vector3 pos, Material wood, Material metal, Font font)
+              {
+                  var root = new GameObject(real ? "Chest_REAL" : "Chest_fake");
+                  root.transform.position = pos;
+                  Vector3 flat = new Vector3(pos.x, 0f, pos.z);
+                  if (flat.sqrMagnitude > 0.01f)
+                      root.transform.rotation = Quaternion.LookRotation(flat.normalized);
+
+                  Part(PrimitiveType.Cube, root.transform, new Vector3(0f, 0.35f, 0f), new Vector3(1.2f, 0.7f, 0.8f), wood, true);
+                  Part(PrimitiveType.Cube, root.transform, new Vector3(0f, 0.8f, 0f), new Vector3(1.26f, 0.2f, 0.86f), metal, false);
+                  Part(PrimitiveType.Cube, root.transform, new Vector3(0f, 0.62f, -0.42f), new Vector3(0.18f, 0.22f, 0.06f), metal, false);
+
+                  var lg = new GameObject("Label");
+                  lg.transform.SetParent(root.transform, false);
+                  lg.transform.localPosition = new Vector3(0f, 0.3f, -0.42f);
+
+                  var tm = lg.AddComponent<TextMesh>();
+                  tm.text = label;
+                  tm.font = font;
+                  tm.fontSize = 48;
+                  tm.characterSize = 0.1f;
+                  tm.anchor = TextAnchor.MiddleCenter;
+                  tm.alignment = TextAlignment.Center;
+                  tm.color = new Color(1f, 0.9f, 0.5f);
+
+                  var mr = lg.GetComponent<MeshRenderer>();
+                  mr.sharedMaterial = font.material;
+
+                  var info = root.AddComponent<ChestInfo>();
+                  info.real = real;
+                  info.labelRenderer = mr;
+              }
+
+              static void BuildScene(string scenePath)
+              {
+                  Directory.CreateDirectory("Assets/Scenes");
+                  var scene = EditorSceneManager.NewScene(NewSceneSetup.EmptyScene, NewSceneMode.Single);
+
+                  // Ambiance nuit
+                  RenderSettings.skybox = null;
+                  RenderSettings.ambientMode = AmbientMode.Flat;
+                  RenderSettings.ambientLight = new Color(0.03f, 0.04f, 0.07f);
+                  RenderSettings.fog = true;
+                  RenderSettings.fogMode = FogMode.ExponentialSquared;
+                  RenderSettings.fogColor = new Color(0.01f, 0.015f, 0.03f);
+                  RenderSettings.fogDensity = 0.045f;
+
+                  var moonGo = new GameObject("Moon");
+                  var moon = moonGo.AddComponent<Light>();
+                  moon.type = LightType.Directional;
+                  moon.color = new Color(0.4f, 0.5f, 0.9f);
+                  moon.intensity = 0.12f;
+                  moon.shadows = LightShadows.None;
+                  moonGo.transform.rotation = Quaternion.Euler(50f, -30f, 0f);
+
+                  var ground = Mat("Ground", new Color(0.08f, 0.12f, 0.06f), 0f);
+                  var trunk = Mat("Trunk", new Color(0.25f, 0.15f, 0.08f), 0f);
+                  var leaves = Mat("Leaves", new Color(0.05f, 0.2f, 0.07f), 0f);
+                  var wood = Mat("ChestWood", new Color(0.45f, 0.26f, 0.1f), 0.1f);
+                  var metal = Mat("ChestMetal", new Color(0.55f, 0.5f, 0.35f), 0.5f);
+
+                  var plane = GameObject.CreatePrimitive(PrimitiveType.Plane);
+                  plane.name = "Ground";
+                  plane.transform.localScale = new Vector3(12f, 1f, 12f);
+                  plane.GetComponent<Renderer>().sharedMaterial = ground;
+
+                  Font font = Resources.GetBuiltinResource<Font>("Arial.ttf");
+
+                  // Coffres : 1 vrai (loin) + 6 faux
+                  UnityEngine.Random.InitState(Environment.TickCount);
+                  var pts = new List<Vector3>();
+                  Vector3 realPos = Polar(UnityEngine.Random.Range(0f, 360f), UnityEngine.Random.Range(36f, 48f));
+                  pts.Add(realPos);
+                  MakeChest("Sg baa", true, realPos, wood, metal, font);
+
+                  string[] fakes = { "Sg bab", "Sq baa", "Sg ba", "Sg baaa", "5g baa", "Sg baa." };
+                  int placed = 0, guard = 0;
+                  while (placed < fakes.Length && guard++ < 500)
+                  {
+                      Vector3 p = Polar(UnityEngine.Random.Range(0f, 360f), UnityEngine.Random.Range(10f, 46f));
+                      bool ok = true;
+                      foreach (var q in pts)
+                          if ((q - p).magnitude < 9f) { ok = false; break; }
+                      if (!ok) continue;
+                      pts.Add(p);
+                      MakeChest(fakes[placed], false, p, wood, metal, font);
+                      placed++;
+                  }
+
+                  // Arbres
+                  int trees = 0;
+                  for (int i = 0; i < 400 && trees < 170; i++)
+                  {
+                      Vector3 p = new Vector3(UnityEngine.Random.Range(-55f, 55f), 0f, UnityEngine.Random.Range(-55f, 55f));
+                      if (p.magnitude < 6f) continue;
+                      bool ok = true;
+                      foreach (var q in pts)
+                          if ((q - p).magnitude < 3.5f) { ok = false; break; }
+                      if (!ok) continue;
+
+                      var tree = new GameObject("Tree");
+                      tree.transform.position = p;
+                      float h = UnityEngine.Random.Range(0.9f, 1.4f);
+                      Part(PrimitiveType.Cylinder, tree.transform, new Vector3(0f, 2f * h, 0f), new Vector3(0.45f, 2f * h, 0.45f), trunk, true);
+                      Part(PrimitiveType.Sphere, tree.transform, new Vector3(0f, 4.6f * h, 0f), new Vector3(3.2f, 3.2f * h, 3.2f), leaves, false);
+                      trees++;
+                  }
+
+                  // Joueur
+                  var player = new GameObject("Player");
+                  player.transform.position = new Vector3(0f, 1f, 0f);
+                  var cc = player.AddComponent<CharacterController>();
+                  cc.height = 1.8f;
+                  cc.radius = 0.35f;
+                  cc.center = Vector3.zero;
+
+                  var camGo = new GameObject("Camera");
+                  camGo.tag = "MainCamera";
+                  camGo.transform.SetParent(player.transform, false);
+                  camGo.transform.localPosition = new Vector3(0f, 0.7f, 0f);
+                  var cam = camGo.AddComponent<Camera>();
+                  cam.clearFlags = CameraClearFlags.SolidColor;
+                  cam.backgroundColor = new Color(0.01f, 0.015f, 0.03f);
+                  cam.nearClipPlane = 0.1f;
+                  cam.farClipPlane = 90f;
+                  cam.fieldOfView = 70f;
+                  camGo.AddComponent<AudioListener>();
+
+                  var lampGo = new GameObject("Flashlight");
+                  lampGo.transform.SetParent(camGo.transform, false);
+                  lampGo.transform.localPosition = new Vector3(0.25f, -0.2f, 0.1f);
+                  var lamp = lampGo.AddComponent<Light>();
+                  lamp.type = LightType.Spot;
+                  lamp.range = 30f;
+                  lamp.spotAngle = 48f;
+                  lamp.intensity = 3.5f;
+                  lamp.color = new Color(1f, 0.96f, 0.85f);
+                  lamp.shadows = LightShadows.None;
+
+                  var gm = new GameObject("GameManager");
+                  var game = gm.AddComponent<ForestGame>();
+                  game.player = cc;
+                  game.cam = camGo.transform;
+
+                  EditorSceneManager.SaveScene(scene, scenePath);
+                  Debug.Log("CIBUILD: scène créée avec " + trees + " arbres et " + (placed + 1) + " coffres");
+              }
+
+              public static void Build()
+              {
+                  try
+                  {
+                      string scenePath = "Assets/Scenes/Forest.unity";
+                      BuildScene(scenePath);
+                      AssetDatabase.SaveAssets();
+
+                      EditorBuildSettings.scenes = new[] { new EditorBuildSettingsScene(scenePath, true) };
+
+                      PlayerSettings.companyName = "latrik";
+                      PlayerSettings.productName = "Night Forest";
+                      PlayerSettings.SetApplicationIdentifier(NamedBuildTarget.iOS, "com.latrik.nightforest");
+                      PlayerSettings.SetScriptingBackend(NamedBuildTarget.iOS, ScriptingImplementation.IL2CPP);
+                      PlayerSettings.defaultInterfaceOrientation = UIOrientation.LandscapeLeft;
+                      PlayerSettings.colorSpace = ColorSpace.Gamma;
+                      PlayerSettings.iOS.targetOSVersionString = "13.0";
+                      PlayerSettings.iOS.sdkVersion = iOSSdkVersion.DeviceSDK;
+
+                      string outDir = Path.GetFullPath(Path.Combine(Application.dataPath, "..", "build", "iOS"));
+                      Directory.CreateDirectory(outDir);
+
+                      var options = new BuildPlayerOptions
+                      {
+                          scenes = new[] { scenePath },
+                          locationPathName = outDir,
+                          target = BuildTarget.iOS,
+                          options = BuildOptions.None
+                      };
+
+                      var report = BuildPipeline.BuildPlayer(options);
+                      Debug.Log("CIBUILD: résultat = " + report.summary.result);
+                      EditorApplication.Exit(report.summary.result == BuildResult.Succeeded ? 0 : 1);
+                  }
+                  catch (Exception e)
+                  {
+                      Debug.LogError("CIBUILD-EXCEPTION: " + e);
+                      EditorApplication.Exit(1);
+                  }
+              }
+          }
+          EOF
+
+      # ----------------------------------------------------------
+      # BUILD UNITY (Docker)
+      # ----------------------------------------------------------
+
+      - name: Compiler Unity iOS
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          IMAGE="unityci/editor:ubuntu-${UNITY_VERSION}-ios-3"
+          docker pull "$IMAGE"
+
+          set +e
+
+          docker run --rm \
+            -e UNITY_EMAIL \
+            -e UNITY_PASSWORD \
+            -v "$PWD/proj:/project" \
+            -v "$PWD/logs:/logs" \
+            "$IMAGE" bash -c '
+              set -o pipefail
+
+              LC=$(find /opt/unity \
+                -name Unity.Licensing.Client \
+                -type f | head -n1)
+
+              if [ -n "$LC" ]; then
+                chmod +x "$LC"
+
+                "$LC" --activate-all \
+                  --username "$UNITY_EMAIL" \
+                  --password "$UNITY_PASSWORD" \
+                  --include-personal \
+                  2>&1 | tee /logs/license.log
+              fi
+
+              unity-editor \
+                -batchmode \
+                -nographics \
+                -quit \
+                -username "$UNITY_EMAIL" \
+                -password "$UNITY_PASSWORD" \
+                -projectPath /project \
+                -buildTarget iOS \
+                -executeMethod CIBuild.Build \
+                -logFile /logs/unity_build.log
+
+              echo $? > /logs/unity_exit.txt
+            '
+
+          set -e
+
+          sudo chown -R "$USER" proj logs
+
+          UNITY_EXIT=$(cat logs/unity_exit.txt 2>/dev/null || echo 1)
+          echo "Unity exit : $UNITY_EXIT"
+
+          grep -E 'CIBUILD' logs/unity_build.log || true
+
+          if [ "$UNITY_EXIT" != "0" ]; then
+            echo "=== Erreurs C# ==="
+            grep -E 'error CS[0-9]+|CIBUILD-EXCEPTION' logs/unity_build.log | sort -u | head -n 40 || true
+            echo "=== Fin du log ==="
+            tail -n 60 logs/unity_build.log || true
+            echo "::error::Build Unity échoué"
+            exit 1
+          fi
+
+          [ -f proj/build/iOS/Unity-iPhone.xcodeproj/project.pbxproj ] || {
+            echo "::error::Projet Xcode absent"
+            exit 1
+          }
+
+          echo "Build Unity terminé"
+
+      - name: Upload logs Unity
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: unity-build-logs
+          path: logs/
+          if-no-files-found: warn
+
+      - name: Créer archive Xcode
+        run: |
+          cd proj/build/iOS
+          zip -qr "$GITHUB_WORKSPACE/xcode_project.zip" .
+          ls -lh "$GITHUB_WORKSPACE/xcode_project.zip"
+
+      - name: Upload projet Xcode
+        uses: actions/upload-artifact@v4
+        with:
+          name: xcode-project
+          path: xcode_project.zip
+          retention-days: 3
+
+
+  # ============================================================
+  # JOB 2 : XCODE + IPA + GOFILE
+  # ============================================================
+
+  xcode-ipa:
+    name: Xcode Archive + IPA
+    needs: unity-ios
+    runs-on: macos-latest
+    timeout-minutes: 60
+
+    steps:
+      - name: Télécharger projet Xcode
+        uses: actions/download-artifact@v4
+        with:
+          name: xcode-project
+
+      - name: Décompresser
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          mkdir -p xc out
+          unzip -q xcode_project.zip -d xc
+
+          find xc -name project.pbxproj | grep -q . || {
+            echo "::error::Aucun projet Xcode"
+            exit 1
+          }
+
+      - name: Archive Xcode
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          PBX=$(find xc -name project.pbxproj | head -n1)
+          PROJ=$(dirname "$PBX")
+
+          xcodebuild \
+            -project "$PROJ" \
+            -scheme Unity-iPhone \
+            -configuration Release \
+            -sdk iphoneos \
+            -archivePath out/Game.xcarchive \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            archive \
+            2>&1 | tee out/xcodebuild.log | tail -n 60
+
+      - name: Générer IPA
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          APP=$(find \
+            out/Game.xcarchive/Products/Applications \
+            -maxdepth 1 -name '*.app' | head -n1)
+
+          [ -n "$APP" ] || {
+            echo "::error::Aucun fichier APP"
+            exit 1
+          }
+
+          rm -rf Payload
+          mkdir -p Payload
+          cp -R "$APP" Payload/
+
+          zip -qry "out/${IPA_NAME}.ipa" Payload
+          ls -lh out/
+
+      - name: Upload IPA sur GoFile
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          IPA="out/${IPA_NAME}.ipa"
+
+          [ -f "$IPA" ] || {
+            echo "::error::IPA introuvable"
+            exit 1
+          }
+
+          RESP=""
+          for i in 1 2 3; do
+            RESP=$(curl -fsS --retry 2 \
+              -F "file=@${IPA}" \
+              https://upload.gofile.io/uploadfile || true)
+
+            if [ "$(echo "$RESP" | jq -r '.status // empty')" = "ok" ]; then
+              break
+            fi
+
+            echo "Tentative $i échouée : $RESP"
+            sleep 5
+          done
+
+          URL=$(echo "$RESP" | jq -r '.data.downloadPage // empty')
+
+          [ -n "$URL" ] || {
+            echo "::error::Upload GoFile échoué"
+            exit 1
+          }
+
+          echo "=============================="
+          echo "LIEN GOFILE : $URL"
+          echo "=============================="
+
+          {
+            echo "## IPA : ${IPA_NAME}"
+            echo ""
+            echo "$URL"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload IPA et logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ipa-and-logs
+          path: out/
+          retention-days: 5
