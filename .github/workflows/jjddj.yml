@@ -1,0 +1,25 @@
+name: Build
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Télécharger le repo en zip
+        run: |
+          curl -L -o repo.zip https://github.com/vtcaua2014-dev/Cracker2022/archive/refs/heads/main.zip
+
+      - name: Unzip
+        run: |
+          unzip -q repo.zip -d extracted
+          ls extracted/Cracker2022-main
+
+      - name: Sauvegarder le résultat
+        uses: actions/upload-artifact@v4
+        with:
+          name: Cracker2022
+          path: extracted/
